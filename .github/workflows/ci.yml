@@ -18,8 +18,8 @@ jobs:
       fail-fast: false
       matrix:
         # The manifest watcher has macOS-only code paths. Hosted arm64 macOS runners can be
-        # unavailable for long periods, so macOS runs on Intel.
-        os: [ubuntu-latest, macos-26-intel]
+        # unavailable for long periods, so macOS runs on Intel and does not hold up pull requests.
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest", "macos-26-intel"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
