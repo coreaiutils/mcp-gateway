@@ -153,7 +153,7 @@ func (r *SecretResolver) ResolveString(ctx context.Context, raw string) (string,
 
 		out, err := r.runner(runCtx, r.opqBin, "get", key)
 		if err != nil {
-			return "", fmt.Errorf("%w: opq key %q: %v", ErrSecretResolveFailed, key, err)
+			return "", fmt.Errorf("%w: opq key %q: %v (if this opq version refuses non-interactive reads, run \"opq exec -e VAR=%s -- mcpgw serve --transport uds\" and reference ${VAR} instead)", ErrSecretResolveFailed, key, err, key)
 		}
 		return trimSecretOutput(out), nil
 	}

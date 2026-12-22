@@ -23,6 +23,7 @@
 
 ## Invariants
 - `[discover.go:normalizeServer]` — Raw values in `env` blocks are never retained; non-empty values that are not already `${...}` or `secret://...` placeholders are replaced with `${KEY}`. Secret-looking HTTP headers (`auth`, `token`, `secret`, `key`, `cookie`, `password`, or `Bearer ...`) are likewise replaced with `${...}` placeholders.
+- `[sanitize.go:secretSanitizer]` — Recognized secrets in arguments and URLs are replaced with `${...}` placeholders; distinct literals never share a variable.
 - `[discover.go:isSelfGateway]` — Disabled entries and self-gateway entries (`personal-hybrid-gateway`, `mcpgw`, or binary `mcpgw`/`mcpgw.exe`) are skipped during discovery.
 - `[discover.go:DiscoverConfigs]` — First-seen sanitized server name wins across scanned sources; missing config files are skipped silently while read/parse errors are appended to `DiscoveryResult.Warnings`; unsupported source names return an error.
 - `[discover.go:MergeManifest]` — Non-destructive: existing servers, gateway limits, and policies are deep-cloned and preserved intact; servers missing from `discovered` are listed in `DiffReport.OrphanedServers` rather than deleted.

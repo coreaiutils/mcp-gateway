@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/coreaiutils/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/policy"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/oauth2/clientcredentials"
@@ -49,6 +50,7 @@ type Session struct {
 	cfg        manifest.UpstreamServer
 	cs         *mcp.ClientSession
 	logger     *slog.Logger
+	secrets    *policy.Expander // nil for custom transports
 
 	lastUsed atomic.Int64
 	closed   atomic.Bool
@@ -98,6 +100,7 @@ func DialSession(
 	var transport mcp.Transport
 	var stderrWriter *io.PipeWriter
 	var stderrDone chan struct{}
+	var secrets *policy.Expander
 	var err error
 
 	if customTransport != nil {
@@ -105,22 +108,24 @@ func DialSession(
 	} else {
 		switch strings.ToLower(strings.TrimSpace(cfg.Transport)) {
 		case "", "stdio":
-			transport, stderrWriter, stderrDone, err = buildStdioTransport(connectCtx, serverName, cfg, resolver, logger, redactor)
+			transport, stderrWriter, stderrDone, secrets, err = buildStdioTransport(connectCtx, serverName, cfg, resolver, logger, redactor)
 		case "http":
+			var endpoint string
 			var httpClient *http.Client
-			httpClient, err = buildHTTPClient(connectCtx, cfg, resolver)
+			endpoint, httpClient, secrets, err = buildHTTPEndpoint(connectCtx, cfg, resolver)
 			if err == nil {
 				transport = &mcp.StreamableClientTransport{
-					Endpoint:   cfg.URL,
+					Endpoint:   endpoint,
 					HTTPClient: httpClient,
 				}
 			}
 		case "sse":
+			var endpoint string
 			var httpClient *http.Client
-			httpClient, err = buildHTTPClient(connectCtx, cfg, resolver)
+			endpoint, httpClient, secrets, err = buildHTTPEndpoint(connectCtx, cfg, resolver)
 			if err == nil {
 				transport = &mcp.SSEClientTransport{
-					Endpoint:   cfg.URL,
+					Endpoint:   endpoint,
 					HTTPClient: httpClient,
 				}
 			}
@@ -132,8 +137,12 @@ func DialSession(
 		}
 	}
 
+	sdkLogger := logger
+	if secrets != nil {
+		sdkLogger = slog.New(scrubHandler{Handler: logger.Handler(), secrets: secrets})
+	}
 	clientOpts := &mcp.ClientOptions{
-		Logger: logger,
+		Logger: sdkLogger,
 	}
 	if callbacks.OnToolListChanged != nil {
 		cb := callbacks.OnToolListChanged
@@ -169,7 +178,7 @@ func DialSession(
 		if stderrDone != nil {
 			<-stderrDone
 		}
-		return nil, fmt.Errorf("upstream %q: connect: %w", serverName, err)
+		return nil, scrubError(fmt.Errorf("upstream %q: connect: %w", serverName, err), secrets)
 	}
 
 	s := &Session{
@@ -177,6 +186,7 @@ func DialSession(
 		cfg:          cfg,
 		cs:           cs,
 		logger:       logger,
+		secrets:      secrets,
 		doneCh:       make(chan struct{}),
 		stderrWriter: stderrWriter,
 		stderrDone:   stderrDone,
@@ -185,7 +195,7 @@ func DialSession(
 
 	// Monitor session lifetime for crash detection without blocking callers.
 	go func() {
-		werr := cs.Wait()
+		werr := scrubError(cs.Wait(), secrets)
 		s.waitMu.Lock()
 		s.waitErr = werr
 		s.waitMu.Unlock()
@@ -217,7 +227,21 @@ func (s *Session) callTool(ctx context.Context, rawToolName string, args map[str
 		Arguments: args,
 	})
 	s.Touch()
-	return res, err
+	return s.scrubToolError(res), scrubError(err, s.secrets)
+}
+
+// scrubToolError hides resolved secrets in the text of a failed tool result, which callers
+// turn into an error message. Successful results are data and stay untouched.
+func (s *Session) scrubToolError(res *mcp.CallToolResult) *mcp.CallToolResult {
+	if s.secrets == nil || res == nil || !res.IsError {
+		return res
+	}
+	for _, content := range res.Content {
+		if text, ok := content.(*mcp.TextContent); ok {
+			text.Text = s.secrets.Redact(text.Text)
+		}
+	}
+	return res
 }
 
 // ListTools lists all tools from the upstream session across pagination cursors.
@@ -234,7 +258,7 @@ func (s *Session) listTools(ctx context.Context) ([]*mcp.Tool, error) {
 	for {
 		res, err := s.cs.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
 		if err != nil {
-			return nil, err
+			return nil, scrubError(err, s.secrets)
 		}
 		tools = append(tools, res.Tools...)
 		if res.NextCursor == "" {
@@ -260,7 +284,7 @@ func (s *Session) listResources(ctx context.Context) ([]*mcp.Resource, error) {
 	for {
 		res, err := s.cs.ListResources(ctx, &mcp.ListResourcesParams{Cursor: cursor})
 		if err != nil {
-			return nil, err
+			return nil, scrubError(err, s.secrets)
 		}
 		resources = append(resources, res.Resources...)
 		if res.NextCursor == "" {
@@ -283,7 +307,7 @@ func (s *Session) ReadResource(ctx context.Context, uri string) ([]byte, string,
 func (s *Session) readResource(ctx context.Context, uri string) ([]byte, string, error) {
 	res, err := s.cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
 	if err != nil {
-		return nil, "", err
+		return nil, "", scrubError(err, s.secrets)
 	}
 	s.Touch()
 	if res == nil || len(res.Contents) == 0 {
@@ -327,9 +351,9 @@ func (s *Session) ping(ctx context.Context) (time.Duration, error) {
 			if errors.As(listErr, &listRPCErr) && listRPCErr.Code == jsonrpc.CodeMethodNotFound && s.Alive() {
 				return elapsed, nil
 			}
-			return elapsed, listErr
+			return elapsed, scrubError(listErr, s.secrets)
 		}
-		return time.Since(start), err
+		return time.Since(start), scrubError(err, s.secrets)
 	}
 	elapsed := time.Since(start)
 	s.Touch()
@@ -371,7 +395,7 @@ func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
 		if s.cs != nil {
-			s.closeErr = s.cs.Close()
+			s.closeErr = scrubError(s.cs.Close(), s.secrets)
 		}
 		<-s.doneCh
 		if s.stderrWriter != nil {
@@ -391,18 +415,26 @@ func buildStdioTransport(
 	resolver SecretResolver,
 	logger *slog.Logger,
 	redactor StringRedactor,
-) (mcp.Transport, *io.PipeWriter, chan struct{}, error) {
+) (mcp.Transport, *io.PipeWriter, chan struct{}, *policy.Expander, error) {
 	bin, args := cfg.FullCommand()
 	if bin == "" {
-		return nil, nil, nil, fmt.Errorf("upstream %q: stdio transport requires command", serverName)
+		return nil, nil, nil, nil, fmt.Errorf("upstream %q: stdio transport requires command", serverName)
 	}
 
 	env, err := resolver.ResolveEnv(ctx, os.Environ(), cfg.Env)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("upstream %q: resolve env: %w", serverName, err)
+		return nil, nil, nil, nil, fmt.Errorf("upstream %q: resolve env: %w", serverName, err)
 	}
 
-	cmd := exec.Command(bin, args...)
+	secrets := newArgsExpander(ctx, resolver, cfg.Env, env)
+	expanded := make([]string, len(args))
+	for i, raw := range args {
+		if expanded[i], err = secrets.Expand(raw); err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("upstream %q: resolve args[%d]: %w", serverName, i, err)
+		}
+	}
+
+	cmd := exec.Command(bin, expanded...)
 	cmd.Env = env
 
 	// Invariant 5: pipe child stderr exclusively into slog so stdout stays byte-pure JSON-RPC.
@@ -420,6 +452,7 @@ func buildStdioTransport(
 			if strings.TrimSpace(line) == "" {
 				continue
 			}
+			line = secrets.Redact(line)
 			if redactor != nil {
 				line = redactor.RedactString(line)
 			}
@@ -431,7 +464,106 @@ func buildStdioTransport(
 		Command:           cmd,
 		TerminateDuration: 3 * time.Second,
 	}
-	return transport, pw, stderrDone, nil
+	return transport, pw, stderrDone, secrets, nil
+}
+
+// newArgsExpander resolves ${VAR} against the child's own environment, so arguments can use
+// variables that exist only in the server's env block.
+func newArgsExpander(ctx context.Context, resolver SecretResolver, declared map[string]string, env []string) *policy.Expander {
+	vars := make(map[string]string, len(env))
+	for _, entry := range env {
+		if name, val, ok := strings.Cut(entry, "="); ok {
+			vars[name] = val
+		}
+	}
+	secrets := &policy.Expander{}
+	// A child can echo only the credential of a composite value such as "Bearer ${TOKEN}".
+	nested := policy.Expander{Resolve: func(ref string) (string, error) {
+		val, err := resolver.ResolveString(ctx, ref)
+		secrets.Remember(val)
+		return val, err
+	}}
+	secrets.Resolve = func(ref string) (string, error) {
+		name, ok := strings.CutPrefix(ref, "${")
+		if !ok {
+			return resolver.ResolveString(ctx, ref)
+		}
+		name = strings.TrimSuffix(name, "}")
+		if raw := declared[name]; strings.Contains(raw, "${") {
+			if _, err := nested.Expand(raw); err != nil {
+				return "", err
+			}
+		}
+		val, ok := vars[name]
+		if !ok {
+			return "", fmt.Errorf("environment variable not set: %s (write $%s to pass it literally)", ref, ref)
+		}
+		return val, nil
+	}
+	return secrets
+}
+
+// scrubbedError hides resolved secrets in the message. It supports errors.Is but has no
+// Unwrap, because the cause still carries the original message.
+type scrubbedError struct {
+	err     error
+	secrets *policy.Expander
+}
+
+func (e *scrubbedError) Error() string        { return e.secrets.Redact(e.err.Error()) }
+func (e *scrubbedError) Is(target error) bool { return errors.Is(e.err, target) }
+
+func scrubError(err error, secrets *policy.Expander) error {
+	if err == nil || secrets == nil {
+		return err
+	}
+	return &scrubbedError{err: err, secrets: secrets}
+}
+
+// scrubHandler hides resolved secrets in records logged by the MCP SDK.
+type scrubHandler struct {
+	slog.Handler
+	secrets *policy.Expander
+}
+
+func (h scrubHandler) Handle(ctx context.Context, rec slog.Record) error {
+	clean := slog.NewRecord(rec.Time, rec.Level, h.secrets.Redact(rec.Message), rec.PC)
+	rec.Attrs(func(attr slog.Attr) bool {
+		clean.AddAttrs(h.scrub(attr))
+		return true
+	})
+	return h.Handler.Handle(ctx, clean)
+}
+
+func (h scrubHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	clean := make([]slog.Attr, len(attrs))
+	for i, attr := range attrs {
+		clean[i] = h.scrub(attr)
+	}
+	return scrubHandler{Handler: h.Handler.WithAttrs(clean), secrets: h.secrets}
+}
+
+func (h scrubHandler) WithGroup(name string) slog.Handler {
+	return scrubHandler{Handler: h.Handler.WithGroup(name), secrets: h.secrets}
+}
+
+func (h scrubHandler) scrub(attr slog.Attr) slog.Attr {
+	attr.Value = attr.Value.Resolve()
+	if attr.Value.Kind() == slog.KindGroup {
+		group := attr.Value.Group()
+		clean := make([]slog.Attr, len(group))
+		for i, nested := range group {
+			clean[i] = h.scrub(nested)
+		}
+		return slog.Attr{Key: attr.Key, Value: slog.GroupValue(clean...)}
+	}
+	switch val := attr.Value.Any().(type) {
+	case string:
+		return slog.String(attr.Key, h.secrets.Redact(val))
+	case error:
+		return slog.String(attr.Key, h.secrets.Redact(val.Error()))
+	}
+	return attr
 }
 
 type headerAuthRoundTripper struct {
@@ -451,6 +583,23 @@ func (rt *headerAuthRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 		cloned.Header.Set("Authorization", rt.authHeader)
 	}
 	return rt.base.RoundTrip(cloned)
+}
+
+// buildHTTPEndpoint returns the resolved URL and a client that adds headers and
+// authentication to each request.
+func buildHTTPEndpoint(ctx context.Context, cfg manifest.UpstreamServer, resolver SecretResolver) (string, *http.Client, *policy.Expander, error) {
+	client, err := buildHTTPClient(ctx, cfg, resolver)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	secrets := &policy.Expander{Resolve: func(ref string) (string, error) {
+		return resolver.ResolveString(ctx, ref)
+	}}
+	endpoint, err := secrets.Expand(cfg.URL)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("resolve url: %w", err)
+	}
+	return endpoint, client, secrets, nil
 }
 
 func buildHTTPClient(ctx context.Context, cfg manifest.UpstreamServer, resolver SecretResolver) (*http.Client, error) {

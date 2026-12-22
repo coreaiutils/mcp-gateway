@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +23,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/coreaiutils/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/policy"
 )
 
 const (
@@ -401,17 +404,15 @@ func normalizeServer(
 		}
 	}
 
+	secrets := newSecretSanitizer(serverName)
+
 	srv := manifest.UpstreamServer{
 		Transport:      resolvedTransport,
 		Mode:           "live",
-		URL:            strings.TrimSpace(url),
 		BearerTokenEnv: strings.TrimSpace(bearerTokenEnv),
 	}
 	if strings.TrimSpace(command) != "" {
 		srv.Command = manifest.CommandList{strings.TrimSpace(command)}
-		if len(args) > 0 {
-			srv.Args = append([]string(nil), args...)
-		}
 	}
 
 	discoveredSet := make(map[string]struct{})
@@ -421,66 +422,90 @@ func normalizeServer(
 		discoveredSet[srv.BearerTokenEnv] = struct{}{}
 	}
 
+	// Every existing reference is reserved first, so no generated variable can shadow one.
+	secrets.reserveReferences(url)
+	secrets.reserveReferences("${" + srv.BearerTokenEnv + "}")
+	for _, v := range env {
+		secrets.reserveReferences(v)
+	}
+	for _, v := range headers {
+		secrets.reserveReferences(v)
+	}
+	declared := make(map[string]struct{}, len(env))
+	for k := range env {
+		declared[strings.TrimSpace(k)] = struct{}{}
+	}
+	for _, arg := range args {
+		for _, match := range referenceRe.FindAllStringSubmatch(arg, -1) {
+			if _, ok := declared[match[1]]; !ok {
+				secrets.reserved[match[1]] = struct{}{}
+			}
+		}
+	}
+
 	if len(env) > 0 {
 		cleanEnv := make(map[string]string, len(env))
-		for k, v := range env {
+		for _, k := range slices.Sorted(maps.Keys(env)) {
 			key := strings.TrimSpace(k)
 			if key == "" {
 				continue
 			}
 			discoveredSet[key] = struct{}{}
-			trimmed := strings.TrimSpace(v)
+			trimmed := strings.TrimSpace(env[k])
 			switch {
-			case trimmed == "":
-				cleanEnv[key] = ""
-			case isSecretPlaceholder(trimmed):
+			case trimmed == "" || isReference(trimmed):
 				cleanEnv[key] = trimmed
+			case referenceRe.MatchString(trimmed) && !isSecretName(key):
+				cleanEnv[key] = secrets.value(key, trimmed)
 			default:
-				cleanEnv[key] = fmt.Sprintf("${%s}", key)
-				sanitizedSet[key] = struct{}{}
+				cleanEnv[key] = secrets.placeholder(key, trimmed)
 			}
 		}
 		if len(cleanEnv) > 0 {
 			srv.Env = cleanEnv
 		}
+		// Arguments see the child's variables, so a declared name is only reusable for
+		// the literal it already holds.
+		for key, val := range cleanEnv {
+			if val != "${"+key+"}" || secrets.values[key] == "" {
+				secrets.reserved[key] = struct{}{}
+			}
+		}
 	}
 
 	if len(headers) > 0 {
 		cleanHeaders := make(map[string]string, len(headers))
-		for k, v := range headers {
+		for _, k := range slices.Sorted(maps.Keys(headers)) {
 			hk := strings.TrimSpace(k)
 			if hk == "" {
 				continue
 			}
-			trimmed := strings.TrimSpace(v)
-			if isSecretPlaceholder(trimmed) || !looksLikeSecretHeader(hk, trimmed) {
+			trimmed := strings.TrimSpace(headers[k])
+			switch {
+			case isReference(trimmed):
 				cleanHeaders[hk] = trimmed
-				continue
+			case trimmed != "" && looksLikeSecretHeader(hk, trimmed):
+				cleanHeaders[hk] = secrets.header(hk, trimmed)
+			default:
+				cleanHeaders[hk] = secrets.text(hk, trimmed)
 			}
-			envKey := strings.ToUpper(SanitizeIdentifier(serverName + "_" + hk))
-			if strings.HasPrefix(strings.ToLower(trimmed), "bearer ") {
-				envKey = strings.ToUpper(SanitizeIdentifier(serverName + "_token"))
-				cleanHeaders[hk] = fmt.Sprintf("Bearer ${%s}", envKey)
-			} else {
-				cleanHeaders[hk] = fmt.Sprintf("${%s}", envKey)
-			}
-			discoveredSet[envKey] = struct{}{}
-			sanitizedSet[envKey] = struct{}{}
 		}
 		if len(cleanHeaders) > 0 {
 			srv.Headers = cleanHeaders
 		}
 	}
 
-	return srv, sortedSet(discoveredSet), sortedSet(sanitizedSet)
-}
-
-func isSecretPlaceholder(val string) bool {
-	if strings.HasPrefix(val, "secret://") {
-		return true
+	// Runs after env and headers so their variables keep the documented names.
+	srv.URL = secrets.text("url", strings.TrimSpace(url))
+	if len(srv.Command) > 0 && len(args) > 0 {
+		srv.Args = secrets.args(args)
 	}
-	// Matches ${VAR} or Bearer ${VAR}
-	return strings.Contains(val, "${") && strings.Contains(val, "}")
+	for key := range secrets.values {
+		discoveredSet[key] = struct{}{}
+		sanitizedSet[key] = struct{}{}
+	}
+
+	return srv, sortedSet(discoveredSet), sortedSet(sanitizedSet)
 }
 
 func looksLikeSecretHeader(key, val string) bool {
@@ -565,6 +590,7 @@ func probeSingleServer(ctx context.Context, name string, srv manifest.UpstreamSe
 		transport mcp.Transport
 		err       error
 	)
+	secrets := newProbeExpander(srv)
 	if factory != nil {
 		transport, err = factory(sctx, name, srv)
 	} else {
@@ -572,10 +598,10 @@ func probeSingleServer(ctx context.Context, name string, srv manifest.UpstreamSe
 			out.Duration = time.Since(start)
 			return out
 		}
-		transport, err = buildProbeTransport(sctx, srv)
+		transport, err = buildProbeTransport(sctx, srv, secrets)
 	}
 	if err != nil {
-		out.Error = err.Error()
+		out.Error = secrets.Redact(err.Error())
 		out.Duration = time.Since(start)
 		return out
 	}
@@ -587,7 +613,7 @@ func probeSingleServer(ctx context.Context, name string, srv manifest.UpstreamSe
 
 	session, err := client.Connect(sctx, transport, nil)
 	if err != nil {
-		out.Error = fmt.Sprintf("connect: %v", err)
+		out.Error = secrets.Redact(fmt.Sprintf("connect: %v", err))
 		out.Duration = time.Since(start)
 		return out
 	}
@@ -595,7 +621,7 @@ func probeSingleServer(ctx context.Context, name string, srv manifest.UpstreamSe
 
 	tools, err := listAllTools(sctx, session)
 	if err != nil {
-		out.Error = fmt.Sprintf("tools/list: %v", err)
+		out.Error = secrets.Redact(fmt.Sprintf("tools/list: %v", err))
 		out.Duration = time.Since(start)
 		return out
 	}
@@ -610,12 +636,22 @@ func probeSingleServer(ctx context.Context, name string, srv manifest.UpstreamSe
 	return out
 }
 
-func buildProbeTransport(ctx context.Context, srv manifest.UpstreamServer) (mcp.Transport, error) {
+func buildProbeTransport(ctx context.Context, srv manifest.UpstreamServer, secrets *policy.Expander) (mcp.Transport, error) {
+	endpoint, err := secrets.Expand(srv.URL)
+	if err != nil {
+		return nil, err
+	}
 	switch srv.Transport {
 	case "", "stdio":
-		bin, args := srv.FullCommand()
+		bin, rawArgs := srv.FullCommand()
 		if bin == "" {
 			return nil, errors.New("stdio server has empty command")
+		}
+		args := make([]string, len(rawArgs))
+		for i, raw := range rawArgs {
+			if args[i], err = secrets.Expand(raw); err != nil {
+				return nil, err
+			}
 		}
 		cmd := exec.CommandContext(ctx, bin, args...)
 		cmd.Stderr = io.Discard
@@ -629,7 +665,7 @@ func buildProbeTransport(ctx context.Context, srv manifest.UpstreamServer) (mcp.
 			return nil, errors.New("http server has empty url")
 		}
 		return &mcp.StreamableClientTransport{
-			Endpoint:   srv.URL,
+			Endpoint:   endpoint,
 			HTTPClient: buildProbeHTTPClient(srv),
 		}, nil
 	case "sse":
@@ -637,12 +673,30 @@ func buildProbeTransport(ctx context.Context, srv manifest.UpstreamServer) (mcp.
 			return nil, errors.New("sse server has empty url")
 		}
 		return &mcp.SSEClientTransport{
-			Endpoint:   srv.URL,
+			Endpoint:   endpoint,
 			HTTPClient: buildProbeHTTPClient(srv),
 		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported transport %q", srv.Transport)
 	}
+}
+
+// newProbeExpander resolves references like the runtime does, except that unset variables
+// become empty and secret:// references stay as they are.
+func newProbeExpander(srv manifest.UpstreamServer) *policy.Expander {
+	secrets := &policy.Expander{}
+	secrets.Resolve = func(ref string) (string, error) {
+		if name, ok := strings.CutPrefix(ref, "${"); ok {
+			if val, declared := srv.Env[strings.TrimSuffix(name, "}")]; declared && srv.URL == "" {
+				for _, nested := range envPlaceholderRe.FindAllString(val, -1) {
+					secrets.Remember(expandEnvPlaceholders(nested))
+				}
+				return expandEnvPlaceholders(val), nil
+			}
+		}
+		return expandEnvPlaceholders(ref), nil
+	}
+	return secrets
 }
 
 func resolveEnvForProbe(base []string, overrides map[string]string) []string {
