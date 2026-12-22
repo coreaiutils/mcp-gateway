@@ -26,6 +26,7 @@
 - `[secrets.go:EnvLookup]` — function type matching `os.LookupEnv`.
 - `[secrets.go:SecretOption]` — functional option for `SecretResolver`: `[secrets.go:WithCommandRunner]`, `[secrets.go:WithEnvLookup]`, `[secrets.go:WithAllowExec]`, `[secrets.go:WithOPQBinary]`, `[secrets.go:WithCommandTimeout]`.
 - `[secrets.go:SecretResolver]` — lazy in-memory secret resolver constructed via `[secrets.go:NewSecretResolver]`, exposing `[secrets.go:SecretResolver.ResolveString]` and `[secrets.go:SecretResolver.ResolveEnv]`.
+- `[expand.go:Expander]` — Resolves references in arguments and URLs (`$${NAME}` is a literal `${NAME}`) and redacts the resolved values from errors and logs.
 
 ## Invariants
 - Authorization precedence: `NewEngine` pre-normalizes `defaultAction` once; `EvaluateTool` fast-paths canonical policy strings and checks (1) `srvCfg.DenyTools` (zero-alloc ASCII case-insensitive raw or `server__`/`server.`-stripped match via `[policy.go:isDeniedTool]`, `[policy.go:stripServerPrefixFold]`, `[policy.go:equalFoldFast]`, with Unicode fallback) -> `ErrToolDenied`; (2) effective policy (`srvCfg.Policy` -> `Engine.defaultAction` -> `"allow"`) validating `"allow"`, `"deny"`, `"dry_run_only"` (else `ErrInvalidPolicy`, `"deny"` -> `ErrToolDenied`); (3) read-only tools are permitted if not denied; (4) mutating tools fail with `ErrReadOnlyMode` when `(globalReadOnly || e.IsReadOnly()) && !dryRun`, and `ErrDryRunOnly` when `pol == "dry_run_only" && !dryRun` (`[policy.go:NewEngine]`, `[policy.go:Engine.EvaluateTool]`).

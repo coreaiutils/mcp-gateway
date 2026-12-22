@@ -25,7 +25,7 @@ Persistent multiplexed upstream MCP client pool, transport session manager, and 
 - `[pool.go:Pool.Ping]` — Measures upstream liveness and round-trip latency.
 - `[pool.go:Pool.UpdateServers]` — Atomically swaps precomputed server configs on hot-reload, closing removed/reconfigured sessions while keeping unchanged sessions warm.
 - `[pool.go:Pool.Close]` — Idempotently cancels in-flight dials, stops the idle reaper, and closes all active sessions concurrently.
-- `[session.go:SecretResolver]` — Interface for resolving `${ENV_VAR}` and `secret://` placeholders in env maps and HTTP headers.
+- `[session.go:SecretResolver]` — Interface for resolving `${ENV_VAR}` and `secret://` placeholders in env maps, arguments, URLs, and HTTP headers.
 - `[session.go:StringRedactor]` — Interface for scrubbing secrets from forwarded upstream stderr lines and logs.
 - `[session.go:SessionCallbacks]` — Notification callbacks (`OnToolListChanged`, `OnResourceUpdated`, `OnResourceListChanged`).
 - `[session.go:Session]` — Wrapper around a persistent `*mcp.ClientSession` with liveness monitoring, idle tracking, and stderr isolation.

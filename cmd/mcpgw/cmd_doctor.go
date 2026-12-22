@@ -13,6 +13,7 @@ import (
 
 	"github.com/coreaiutils/mcp-gateway/internal/daemon"
 	"github.com/coreaiutils/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/policy"
 	"github.com/coreaiutils/mcp-gateway/internal/sandbox"
 	"github.com/coreaiutils/mcp-gateway/internal/server"
 )
@@ -239,6 +240,21 @@ func findMissingEnvVars(m *manifest.Manifest) []string {
 	for _, srv := range m.UpstreamServers {
 		if srv == nil || strings.EqualFold(srv.Mode, "mock") {
 			continue
+		}
+		// Expand skips escaped placeholders, and arguments also see the server's env block.
+		var declared map[string]string
+		expander := policy.Expander{Resolve: func(ref string) (string, error) {
+			name := strings.TrimSuffix(strings.TrimPrefix(ref, "${"), "}")
+			if _, ok := declared[name]; !ok {
+				checkRaw(ref)
+			}
+			return "", nil
+		}}
+		_, _ = expander.Expand(srv.URL)
+		declared = srv.Env
+		_, args := srv.FullCommand()
+		for _, v := range args {
+			_, _ = expander.Expand(v)
 		}
 		for _, v := range srv.Env {
 			checkRaw(v)

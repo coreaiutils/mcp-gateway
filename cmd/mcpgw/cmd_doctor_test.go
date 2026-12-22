@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -99,5 +100,16 @@ func TestDoctorDiscovery(t *testing.T) {
 				t.Fatal("missing schema cost")
 			}
 		})
+	}
+}
+
+func TestFindMissingEnvVarsChecksArgsAndURL(t *testing.T) {
+	m := &manifest.Manifest{UpstreamServers: map[string]*manifest.UpstreamServer{
+		"child": {Command: manifest.CommandList{"demo", "${MCPGW_TEST_UNSET_COMMAND}"}, Args: []string{"${MCPGW_TEST_UNSET_ARG}", "${MCPGW_TEST_DECLARED}", "$${MCPGW_TEST_ESCAPED}"}, Env: map[string]string{"MCPGW_TEST_DECLARED": "literal"}},
+		"web":   {URL: "https://example.com/mcp?key=${MCPGW_TEST_UNSET_URL}"},
+	}}
+	want := []string{"MCPGW_TEST_UNSET_ARG", "MCPGW_TEST_UNSET_COMMAND", "MCPGW_TEST_UNSET_URL"}
+	if got := findMissingEnvVars(m); !slices.Equal(got, want) {
+		t.Errorf("findMissingEnvVars = %q, want %q", got, want)
 	}
 }

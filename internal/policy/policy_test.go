@@ -339,6 +339,19 @@ func TestSecretResolver(t *testing.T) {
 		}
 	})
 
+	t.Run("secret://opq/ failure points to opq exec", func(t *testing.T) {
+		r := NewSecretResolver(WithCommandRunner(func(context.Context, string, ...string) ([]byte, error) {
+			return nil, errors.New("exit status 1")
+		}))
+		_, err := r.ResolveString(ctx, "secret://opq/github_pat")
+		if !errors.Is(err, ErrSecretResolveFailed) {
+			t.Fatalf("err = %v, want ErrSecretResolveFailed", err)
+		}
+		if !strings.Contains(err.Error(), "opq exec -e VAR=github_pat -- mcpgw serve") {
+			t.Fatalf("error does not explain the supported opq path: %v", err)
+		}
+	})
+
 	t.Run("secret://opq/ rejects malformed keys and unknown providers", func(t *testing.T) {
 		r := NewSecretResolver(WithCommandRunner(func(context.Context, string, ...string) ([]byte, error) {
 			t.Fatal("runner should not be invoked for invalid secret ref")
