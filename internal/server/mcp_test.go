@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/coreaiutils/mcp-gateway/internal/manifest"
 	"github.com/coreaiutils/mcp-gateway/internal/sandbox"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestIsTextContentStripsMIMEParameters(t *testing.T) {
@@ -109,5 +111,46 @@ func TestRedactErrorSkipsAlreadyRedactedOnlyAtOutermostError(t *testing.T) {
 	clean := errors.New("clean error message")
 	if gSrv.redactError(clean) != clean {
 		t.Fatalf("expected clean error to be returned unchanged")
+	}
+}
+
+// TestCloneToolsListWithRawSchemasPreservesCacheable pins both sides of the
+// contract of the tools/list cache clone: the cache-control fields decided by the
+// SDK (or by ServerOptions.SetCacheable) must survive the rebuild, and nothing
+// may be invented when the source carries no decision.
+func TestCloneToolsListWithRawSchemasPreservesCacheable(t *testing.T) {
+	schema := map[string]any{"type": "object"}
+	cases := []struct {
+		name string
+		in   mcp.Cacheable
+	}{
+		{"sdk default", mcp.Cacheable{TTLMs: 0, CacheScope: "public"}},
+		{"private scope with ttl", mcp.Cacheable{TTLMs: 300000, CacheScope: "private"}},
+		{"unset stays unset", mcp.Cacheable{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &mcp.ListToolsResult{
+				Cacheable: tc.in,
+				Tools:     []*mcp.Tool{{Name: "execute", InputSchema: schema}},
+			}
+			got := cloneToolsListWithRawSchemas(src)
+			if got.Cacheable != tc.in {
+				t.Fatalf("Cacheable = %+v, want %+v (clone must not rewrite the SDK decision)", got.Cacheable, tc.in)
+			}
+			if len(got.Tools) != 1 || got.Tools[0].Name != "execute" {
+				t.Fatalf("tools not carried over: %+v", got.Tools)
+			}
+			if _, ok := got.Tools[0].InputSchema.(json.RawMessage); !ok {
+				t.Fatalf("InputSchema not pre-marshaled: %T", got.Tools[0].InputSchema)
+			}
+		})
+	}
+
+	// The clone must not alias the source slice of tools.
+	src := &mcp.ListToolsResult{Cacheable: mcp.Cacheable{CacheScope: "public"}}
+	clone := cloneToolsListWithRawSchemas(src)
+	if clone.Tools == nil {
+		t.Fatalf("expected non-nil (possibly empty) tools slice")
 	}
 }

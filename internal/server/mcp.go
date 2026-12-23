@@ -264,8 +264,14 @@ func cloneToolsListWithRawSchemas(ltr *mcp.ListToolsResult) *mcp.ListToolsResult
 		}
 		tools[i] = &cp
 	}
+	// The result is rebuilt here to swap in pre-marshaled schemas, which means it
+	// never passes through the SDK's cache normalization again. Carry the
+	// Cacheable decision over so cacheScope stays a valid enum value (SEP-2549
+	// requires "public" | "private"; an empty string is rejected by strict
+	// clients) and any ttlMs set by ServerOptions.SetCacheable survives.
 	return &mcp.ListToolsResult{
-		Tools: tools,
+		Cacheable: ltr.Cacheable,
+		Tools:     tools,
 	}
 }
 

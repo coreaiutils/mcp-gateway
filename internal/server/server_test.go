@@ -1,10 +1,14 @@
 package server_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/coreaiutils/mcp-gateway/internal/manifest"
 	"github.com/coreaiutils/mcp-gateway/internal/sandbox"
@@ -341,5 +345,122 @@ func TestSingleMarshalPopulatesTextAndStructuredAndSyncResourcesVersioned(t *tes
 	}
 	if !foundDynamic {
 		t.Fatalf("expected dynamically added resource to appear after ResourceVersion bump, got %d resources", len(r3.Resources))
+	}
+}
+
+// TestToolsListCacheScopeValidOnWire guards the wire contract of the cache-control
+// fields the SDK adds to list results (SEP-2549). tools/list is served from a
+// pre-marshaled O(1) cache built by cloneToolsListWithRawSchemas; results built
+// there never pass through the SDK's cache normalization, so the gateway must
+// carry the Cacheable decision over itself. Clients that validate the result
+// against the schema (OpenCode, Claude Code) reject an empty cacheScope, since
+// the field is an enum of "public" | "private" and defaults to "public".
+func TestToolsListCacheScopeValidOnWire(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmp := t.TempDir()
+	m := manifest.DefaultManifest()
+	m.Gateway.BlobsDir = tmp + "/blobs"
+	m.Gateway.TelemetryPath = ":memory:"
+
+	gw, err := sandbox.NewGateway(ctx, m)
+	if err != nil {
+		t.Fatalf("NewGateway: %v", err)
+	}
+	defer gw.Close()
+
+	gSrv := server.New(gw)
+	mcpSrv, cleanup := gSrv.NewMCPServer(ctx)
+	defer cleanup()
+
+	// Raw JSON-RPC over pipes: the typed SDK client would accept an empty
+	// cacheScope, so the assertion has to be made against the bytes on the wire.
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	defer func() {
+		_ = c2sW.Close()
+		_ = s2cW.Close()
+	}()
+
+	srvErr := make(chan error, 1)
+	go func() { srvErr <- mcpSrv.Run(ctx, &mcp.IOTransport{Reader: c2sR, Writer: s2cW}) }()
+
+	// Unblock the decoder if the server never answers, so a regression fails
+	// the test instead of hanging the suite.
+	watchdog := time.AfterFunc(15*time.Second, func() {
+		_ = c2sW.CloseWithError(errors.New("tools/list watchdog expired"))
+		_ = s2cW.CloseWithError(errors.New("tools/list watchdog expired"))
+	})
+	defer watchdog.Stop()
+
+	enc := json.NewEncoder(c2sW)
+	dec := json.NewDecoder(bufio.NewReader(s2cR))
+
+	send := func(v any) {
+		if err := enc.Encode(v); err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+	}
+	receive := func() map[string]any {
+		var msg map[string]any
+		if err := dec.Decode(&msg); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return msg
+	}
+
+	send(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2025-06-18",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "wire-client", "version": "0"},
+		},
+	})
+	if init := receive(); init["error"] != nil {
+		t.Fatalf("initialize failed: %v", init["error"])
+	}
+	send(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+	// First call populates the cache, second call is served from it; both must
+	// carry a schema-valid cacheScope.
+	for id := 2; id <= 3; id++ {
+		send(map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/list"})
+		resp := receive()
+
+		result, ok := resp["result"].(map[string]any)
+		if !ok {
+			t.Fatalf("tools/list call %d: missing result: %v", id, resp)
+		}
+		tools, ok := result["tools"].([]any)
+		if !ok || len(tools) != 2 {
+			t.Fatalf("tools/list call %d: expected 2 O(1) tools, got %v", id, result["tools"])
+		}
+
+		scope, present := result["cacheScope"]
+		if !present {
+			t.Fatalf("tools/list call %d: result omits cacheScope: %v", id, result)
+		}
+		scopeStr, ok := scope.(string)
+		if !ok || (scopeStr != "public" && scopeStr != "private") {
+			t.Fatalf("tools/list call %d: cacheScope = %#v, want \"public\" or \"private\"", id, scope)
+		}
+
+		ttl, present := result["ttlMs"]
+		if !present {
+			t.Fatalf("tools/list call %d: result omits ttlMs: %v", id, result)
+		}
+		if _, ok := ttl.(float64); !ok {
+			t.Fatalf("tools/list call %d: ttlMs = %#v, want a number", id, ttl)
+		}
+	}
+
+	cancel()
+	_ = c2sW.Close()
+	if err := <-srvErr; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("server run: %v", err)
 	}
 }
