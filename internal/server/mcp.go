@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -35,9 +36,21 @@ const (
 	blobURITemplate = "blob://{+path}"
 )
 
-// ServerVersion is the semantic version advertised during initialize and --version.
+// ServerVersion is the version advertised during initialize and --version. It defaults to the
+// module version recorded by the Go toolchain, or "devel" when there is none.
 // Override at build time via -ldflags "-X github.com/coreaiutils/mcp-gateway/internal/server.ServerVersion=<ver>".
-var ServerVersion = "0.1.0"
+var ServerVersion string
+
+// The linker flag only works on a variable without a computed initializer, so the default is set here.
+func init() {
+	if ServerVersion != "" {
+		return
+	}
+	ServerVersion = "devel"
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		ServerVersion = strings.TrimPrefix(info.Main.Version, "v")
+	}
+}
 
 // Option customizes a GatewayServer constructed with New.
 type Option func(*GatewayServer)

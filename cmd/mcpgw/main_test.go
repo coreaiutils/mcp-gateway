@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"debug/buildinfo"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -24,10 +25,11 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func buildTestBinary(t *testing.T) string {
+func buildTestBinary(t *testing.T, flags ...string) string {
 	t.Helper()
 	binPath := filepath.Join(t.TempDir(), "mcpgw-test")
-	cmd := exec.Command("go", "build", "-o", binPath, ".")
+	args := append([]string{"build", "-o", binPath}, flags...)
+	cmd := exec.Command("go", append(args, ".")...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("go build mcpgw failed: %v\n%s", err, string(out))
@@ -214,6 +216,39 @@ func TestSubprocessStdioPurityAndCodeMode(t *testing.T) {
 	assertPureJSONRPCStdout(t, capturedStdout.Bytes(), 5)
 }
 
+func TestVersionFollowsBuild(t *testing.T) {
+	version := func(t *testing.T, binPath string) string {
+		t.Helper()
+		out, err := exec.CommandContext(t.Context(), binPath, "--version").CombinedOutput()
+		if err != nil {
+			t.Fatalf("mcpgw --version failed: %v\n%s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	t.Run("module version", func(t *testing.T) {
+		binPath := buildTestBinary(t)
+		info, err := buildinfo.ReadFile(binPath)
+		if err != nil {
+			t.Fatalf("read build info: %v", err)
+		}
+		want := "devel"
+		if v := info.Main.Version; v != "" && v != "(devel)" {
+			want = strings.TrimPrefix(v, "v")
+		}
+		if got := version(t, binPath); got != want {
+			t.Fatalf("mcpgw --version = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("linker flag wins", func(t *testing.T) {
+		binPath := buildTestBinary(t, "-ldflags=-X github.com/coreaiutils/mcp-gateway/internal/server.ServerVersion=9.8.7")
+		if got := version(t, binPath); got != "9.8.7" {
+			t.Fatalf("mcpgw --version = %q, want 9.8.7", got)
+		}
+	})
+}
+
 func TestSubprocessDoctorBenchAndStats(t *testing.T) {
 	binPath := buildTestBinary(t)
 	tmpDir := t.TempDir()
@@ -227,9 +262,7 @@ func TestSubprocessDoctorBenchAndStats(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mcpgw --version failed: %v\n%s", err, string(verOut))
 	}
-	if got := strings.TrimSpace(string(verOut)); got != server.ServerVersion {
-		t.Fatalf("mcpgw --version = %q, want %q", got, server.ServerVersion)
-	}
+	version := strings.TrimSpace(string(verOut))
 
 	// 1. mcpgw doctor --self-test
 	docCmd := exec.CommandContext(ctx, binPath, "doctor", "--self-test")
@@ -259,8 +292,8 @@ func TestSubprocessDoctorBenchAndStats(t *testing.T) {
 	if err := json.Unmarshal(rawJSON, &benchMap); err != nil {
 		t.Fatalf("invalid bench JSON: %v", err)
 	}
-	if benchMap["gateway_version"] != server.ServerVersion {
-		t.Fatalf("bench gateway_version = %v, want %q", benchMap["gateway_version"], server.ServerVersion)
+	if benchMap["gateway_version"] != version {
+		t.Fatalf("bench gateway_version = %v, want %q", benchMap["gateway_version"], version)
 	}
 
 	// 3. mcpgw stats --path <tmp> --since all --json

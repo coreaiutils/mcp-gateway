@@ -25,8 +25,8 @@ func TestRunSelfTest5Steps(t *testing.T) {
 	if !rep.Passed {
 		t.Fatalf("expected RunSelfTest Passed=true, got %+v", rep)
 	}
-	if rep.ServerVersion != server.ServerVersion || server.ServerVersion != "0.1.0" {
-		t.Fatalf("ServerVersion = %q (const/var %q), want 0.1.0", rep.ServerVersion, server.ServerVersion)
+	if rep.ServerVersion == "" || rep.ServerVersion != server.ServerVersion {
+		t.Fatalf("ServerVersion = %q, want %q", rep.ServerVersion, server.ServerVersion)
 	}
 	if rep.ToolCount != 2 {
 		t.Fatalf("expected strictly 2 tools, got %d (%v)", rep.ToolCount, rep.Tools)
