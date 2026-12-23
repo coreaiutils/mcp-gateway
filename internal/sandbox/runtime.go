@@ -1758,14 +1758,8 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 	res, callErr := rt.gw.pool.CallToolWithRetry(rpcCtx, server, tool, callArgs, false)
 	cancel()
 	rt.upstreamRPCs.Add(1)
-	if callErr != nil {
-		return nil, rt.gw.redactError(callErr)
-	}
-	unwrapped, unwrapErr := rt.unwrapCallToolResult(res)
-	if unwrapErr != nil {
-		return nil, rt.gw.redactError(unwrapErr)
-	}
 
+	// A failed or timed-out call may still have changed upstream state.
 	rt.gw.cache.InvalidateServer(server)
 	rt.mu.Lock()
 	if rt.invalidatedSet == nil {
@@ -1773,6 +1767,14 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 	}
 	rt.invalidatedSet[server] = struct{}{}
 	rt.mu.Unlock()
+
+	if callErr != nil {
+		return nil, rt.gw.redactError(callErr)
+	}
+	unwrapped, unwrapErr := rt.unwrapCallToolResult(res)
+	if unwrapErr != nil {
+		return nil, rt.gw.redactError(unwrapErr)
+	}
 
 	return unwrapped, nil
 }

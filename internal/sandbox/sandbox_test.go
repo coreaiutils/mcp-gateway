@@ -314,6 +314,86 @@ func TestExecuteParallelWaveConcurrencyTiming(t *testing.T) {
 	}
 }
 
+// An upstream can apply a write and still report a failure, so the next read must not come
+// from the cache.
+func TestExecuteFailedMutationInvalidatesCache(t *testing.T) {
+	cases := []struct {
+		name string
+		fail func(ctx context.Context) (*mcp.CallToolResult, error)
+	}{
+		{"tool error", func(context.Context) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{
+				IsError: true,
+				Content: []mcp.Content{&mcp.TextContent{Text: "saved, but the notification failed"}},
+			}, nil
+		}},
+		{"timeout", func(ctx context.Context) (*mcp.CallToolResult, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+
+			var note atomic.Value
+			note.Store("old")
+			srv := mcp.NewServer(&mcp.Implementation{Name: "notes", Version: "1.0.0"}, nil)
+			schema := map[string]any{"type": "object"}
+			srv.AddTool(&mcp.Tool{Name: "get_note", InputSchema: schema, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+				func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: note.Load().(string)}}}, nil
+				})
+			srv.AddTool(&mcp.Tool{Name: "set_note", InputSchema: schema},
+				func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					note.Store("new")
+					return tc.fail(ctx)
+				})
+
+			m := manifest.DefaultManifest()
+			m.Gateway.BlobsDir = t.TempDir()
+			m.Gateway.TelemetryPath = ":memory:"
+			m.UpstreamServers["notes"] = &manifest.UpstreamServer{
+				Transport: "stdio",
+				Mode:      "live",
+				Command:   manifest.CommandList{"in-memory"},
+			}
+			gw, err := sandbox.NewGateway(ctx, m, sandbox.WithPoolOptions(upstream.WithTransportFactory(
+				func(context.Context, string, manifest.UpstreamServer) (mcp.Transport, error) {
+					ct, st := mcp.NewInMemoryTransports()
+					if _, err := srv.Connect(ctx, st, nil); err != nil {
+						return nil, err
+					}
+					return ct, nil
+				})))
+			if err != nil {
+				t.Fatalf("NewGateway: %v", err)
+			}
+			defer gw.Close()
+
+			read := func() (any, int) {
+				t.Helper()
+				res, err := gw.Execute(ctx, sandbox.ExecuteRequest{Code: `return mcp.notes.get_note({});`})
+				if err != nil {
+					t.Fatalf("read: %v", err)
+				}
+				return res.Result, int(res.CacheHits)
+			}
+
+			read()
+			if got, hits := read(); got != "old" || hits != 1 {
+				t.Fatalf("warm read = %v with %d cache hits, want old from the cache", got, hits)
+			}
+			if _, err := gw.Execute(ctx, sandbox.ExecuteRequest{Code: `return mcp.notes.set_note({});`, TimeoutMS: 500}); err == nil {
+				t.Fatal("set_note succeeded, want a failure")
+			}
+			if got, hits := read(); got != "new" || hits != 0 {
+				t.Fatalf("read after the failed write = %v with %d cache hits, want new from the upstream", got, hits)
+			}
+		})
+	}
+}
+
 func TestExecuteCacheHitAndSurgicalPerServerInvalidation(t *testing.T) {
 	gw := newTestGateway(t)
 	ctx := context.Background()
