@@ -151,7 +151,7 @@ Only **after** `mujo merge --policy fail` succeeds (and local verification passe
 mcpgw connect --manifest ~/.mcp_gateway/gateway_manifest.yaml
 ```
 
-When a mutating MCP call succeeds on `daemon.sock`, `mcpgw` surgically invalidates only that upstream server's entries in the shared `ResponseCache` so the next wave of speculative agents immediately sees fresh external state.
+When a mutating MCP call completes on `daemon.sock`, even with an error, `mcpgw` surgically invalidates only that upstream server's entries in the shared `ResponseCache` so the next wave of speculative agents immediately sees fresh external state.
 
 Clean shutdown of the host daemon when the batch finishes:
 
