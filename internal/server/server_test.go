@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -462,5 +463,69 @@ func TestToolsListCacheScopeValidOnWire(t *testing.T) {
 	_ = c2sW.Close()
 	if err := <-srvErr; err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("server run: %v", err)
+	}
+}
+
+// The SDK writes per-session annotations into the result it receives, so sessions
+// must not share the cached tools/list value.
+func TestToolsListCacheIsNotSharedBetweenSessions(t *testing.T) {
+	ctx := t.Context()
+
+	m := manifest.DefaultManifest()
+	m.Gateway.BlobsDir = t.TempDir()
+	m.Gateway.TelemetryPath = ":memory:"
+
+	gw, err := sandbox.NewGateway(ctx, m)
+	if err != nil {
+		t.Fatalf("NewGateway: %v", err)
+	}
+	defer gw.Close()
+	gSrv := server.New(gw)
+
+	connect := func(protocolVersion string) *mcp.ClientSession {
+		t.Helper()
+		mcpSrv, cleanup := gSrv.NewMCPServer(ctx)
+		t.Cleanup(cleanup)
+		ct, st := mcp.NewInMemoryTransports()
+		if _, err := mcpSrv.Connect(ctx, st, nil); err != nil {
+			t.Fatalf("server connect: %v", err)
+		}
+		client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+		session, err := client.Connect(ctx, ct, &mcp.ClientSessionOptions{ProtocolVersion: protocolVersion})
+		if err != nil {
+			t.Fatalf("client connect: %v", err)
+		}
+		t.Cleanup(func() { _ = session.Close() })
+		if got := session.InitializeResult().ProtocolVersion; got != protocolVersion {
+			t.Fatalf("negotiated protocol %q, want %q", got, protocolVersion)
+		}
+		return session
+	}
+
+	var wg sync.WaitGroup
+	for range 4 {
+		session := connect("2026-07-28")
+		wg.Go(func() {
+			for range 25 {
+				res, err := session.ListTools(ctx, nil)
+				if err != nil {
+					t.Errorf("tools/list: %v", err)
+					return
+				}
+				if _, ok := res.Meta[mcp.MetaKeyServerInfo]; !ok {
+					t.Error("2026-07-28 result omits the server info annotation")
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	res, err := connect("2025-06-18").ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("tools/list: %v", err)
+	}
+	if len(res.Meta) != 0 || res.ResultType != "" {
+		t.Fatalf("2025-06-18 result carries annotations from another session: _meta=%v resultType=%q", res.Meta, res.ResultType)
 	}
 }

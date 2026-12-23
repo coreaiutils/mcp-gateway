@@ -173,8 +173,9 @@ func (g *GatewayServer) NewMCPServerWithOptions(ctx context.Context, opts Server
 				}
 			case "tools/list":
 				if listReq, ok := req.(*mcp.ListToolsRequest); ok && (listReq.Params == nil || listReq.Params.Cursor == "") {
+					// The SDK annotates the returned result in place, so each call gets its own copy.
 					if cached := g.toolsListCache.Load(); cached != nil {
-						return cached, nil
+						return new(*cached), nil
 					}
 					res, err := next(reqCtx, method, req)
 					if err != nil {
@@ -183,7 +184,7 @@ func (g *GatewayServer) NewMCPServerWithOptions(ctx context.Context, opts Server
 					if ltr, ok := res.(*mcp.ListToolsResult); ok && ltr != nil && ltr.NextCursor == "" && len(ltr.Meta) == 0 {
 						cached := cloneToolsListWithRawSchemas(ltr)
 						g.toolsListCache.Store(cached)
-						return cached, nil
+						return new(*cached), nil
 					}
 					return res, nil
 				}
