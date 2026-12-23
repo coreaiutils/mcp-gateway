@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"math"
@@ -637,6 +638,14 @@ func (c *ResponseCache) slowFetch(
 		fetchCtx = context.WithoutCancel(ctx)
 	}
 
+	// Keyed by generation so a read that starts after an invalidation cannot join a fetch
+	// that started before it.
+	c.mu.RLock()
+	genKey := binary.BigEndian.AppendUint64([]byte(sfKey), c.serverGen[server])
+	genKey = binary.BigEndian.AppendUint64(genKey, c.allGen)
+	c.mu.RUnlock()
+	sfKey = string(genKey)
+
 	doFetch := func() (any, error) {
 		nowCheck := c.now()
 		c.mu.RLock()
@@ -879,27 +888,19 @@ func (c *ResponseCache) InvalidateServer(server string) int {
 	c.mu.Lock()
 	c.serverGen[server]++
 	var evicted int
-	var keysToForget []string
 	if se, ok := c.servers[server]; ok {
 		evicted = se.count()
-		keysToForget = make([]string, 0, evicted)
-		for dk, entry := range se.byDigest {
+		for _, entry := range se.byDigest {
 			c.unlinkLocked(entry)
-			keysToForget = append(keysToForget, sfCompositeKeyDigest(server, dk.tool, dk.digest))
 		}
-		for rk, entry := range se.byRaw {
+		for _, entry := range se.byRaw {
 			c.unlinkLocked(entry)
-			keysToForget = append(keysToForget, sfCompositeKeyRaw(server, rk.tool, rk.rawHash))
 		}
 		delete(c.servers, server)
 		c.totalEntries -= evicted
 		c.evictions.Add(int64(evicted))
 	}
 	c.mu.Unlock()
-
-	for _, sfKey := range keysToForget {
-		c.sf.Forget(sfKey)
-	}
 	return evicted
 }
 
@@ -909,18 +910,8 @@ func (c *ResponseCache) InvalidateAll() int {
 	c.mu.Lock()
 	c.allGen++
 	evicted := c.totalEntries
-	var keysToForget []string
-	if evicted > 0 {
-		keysToForget = make([]string, 0, evicted)
-	}
-	for server, se := range c.servers {
+	for server := range c.servers {
 		c.serverGen[server]++
-		for dk := range se.byDigest {
-			keysToForget = append(keysToForget, sfCompositeKeyDigest(server, dk.tool, dk.digest))
-		}
-		for rk := range se.byRaw {
-			keysToForget = append(keysToForget, sfCompositeKeyRaw(server, rk.tool, rk.rawHash))
-		}
 	}
 	clear(c.servers)
 	c.lruHead = nil
@@ -930,10 +921,6 @@ func (c *ResponseCache) InvalidateAll() int {
 		c.evictions.Add(int64(evicted))
 	}
 	c.mu.Unlock()
-
-	for _, sfKey := range keysToForget {
-		c.sf.Forget(sfKey)
-	}
 	return evicted
 }
 

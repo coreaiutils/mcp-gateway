@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -292,6 +293,54 @@ func TestResponseCacheErrorAndInFlightInvalidation(t *testing.T) {
 	}
 	if rc.Stats().Entries != 0 {
 		t.Fatalf("in-flight fetch invalidated mid-call must not poison cache, got entries=%d", rc.Stats().Entries)
+	}
+}
+
+// A read that starts after an invalidation must not share the result of one that started before it.
+func TestResponseCacheReadAfterInvalidationDoesNotJoinInFlightFetch(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		invalidate func(*ResponseCache)
+	}{
+		{"server", func(rc *ResponseCache) { rc.InvalidateServer("linear") }},
+		{"all", func(rc *ResponseCache) { rc.InvalidateAll() }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rc := NewResponseCache()
+				args := map[string]any{"team": "platform"}
+				read := func(ctx context.Context, fetch func() string) (any, bool, error) {
+					return rc.EnsureLoadedShared(ctx, "linear", "list_tasks", args, time.Minute, func(context.Context) (any, error) {
+						return fetch(), nil
+					})
+				}
+
+				release := make(chan struct{})
+				go func() {
+					_, _, _ = read(context.Background(), func() string {
+						<-release
+						return "old"
+					})
+				}()
+				synctest.Wait()
+				tc.invalidate(rc)
+
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				if got, _, err := read(ctx, func() string { return "new" }); err != nil || got != "new" {
+					t.Errorf("read after invalidation = %v, %v, want new without waiting for the earlier fetch", got, err)
+				}
+
+				close(release)
+				synctest.Wait()
+				if got, hit, err := read(t.Context(), func() string { return "refetched" }); err != nil || got != "new" || !hit {
+					t.Errorf("read after the earlier fetch finished = %v (hit=%t), %v, want new from the cache", got, hit, err)
+				}
+			})
+		})
 	}
 }
 
