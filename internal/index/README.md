@@ -27,6 +27,8 @@
 - `[index.go:Index.Stats]` — Returns distinct server, tool, and resource counts lock-free in $O(1)$.
 - `[index.go:Index.Search]` — Ranks indexed tools and resources using Okapi BM25 (`k1=1.5`, `b=0.75`) by delegating to `SearchFiltered(..., true)`.
 - `[index.go:Index.SearchFiltered]` — Ranks indexed tools (and optionally resources when `includeResources` is true) over the inverted BM25 postings index with Unicode case-folding, PT-BR/EN diacritic stripping, deterministic $O(\log V)$ binary-search prefix fallback, exact-match boosts, and deterministic browse mode for empty or `"*"` queries.
+- `[index.go:Index.FindByFullName]` — Returns the complete hit for an exact `server.tool` name.
+- `[index.go:SearchHit.Truncate]` — Drops the schema and shortens the description of a tool above `maxFullHitBytes`. The `Search` methods always return complete hits.
 - `[index.go:BuildSearchToolsDescription]` — Returns the compact fixed $O(1)$ description string for `search_tools`.
 - `[index.go:BuildExecuteDescription]` — Returns the compact fixed $O(1)$ description string for `execute` (naming `mcp.call`, `mcp.parallel`, `resources.read`, `blobs.read`, and `blobs.readJSON`).
 

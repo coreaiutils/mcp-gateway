@@ -131,6 +131,65 @@ func TestSearchToolsAnd500ToolO1Proof(t *testing.T) {
 	}
 }
 
+func TestSearchToolsTruncatesLargeTools(t *testing.T) {
+	gw := newTestGateway(t)
+	search := func(req sandbox.SearchToolsRequest) *sandbox.SearchToolsResult {
+		t.Helper()
+		res, err := gw.SearchTools(t.Context(), req)
+		if err != nil {
+			t.Fatalf("SearchTools(%+v): %v", req, err)
+		}
+		return res
+	}
+	search(sandbox.SearchToolsRequest{Query: "*"}) // Index the mock servers before replacing one.
+
+	longDesc := "Publish a zeppelin. " + strings.Repeat("Read every rule first. ", 60)
+	gw.Index().UpsertServerTools("linear", []*mcp.Tool{
+		{Name: "publish-zeppelin", Description: longDesc, InputSchema: map[string]any{
+			"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}}, "required": []any{"name"},
+		}},
+		{Name: "list_zeppelin", Description: "List each zeppelin.", InputSchema: map[string]any{
+			"type": "object", "properties": map[string]any{"limit": map[string]any{"type": "integer"}},
+		}},
+	})
+
+	res := search(sandbox.SearchToolsRequest{Query: "zeppelin"})
+	if len(res.Tools) != 2 || !strings.Contains(res.Note, "full_name") {
+		t.Fatalf("expected 2 tools and a note, got %+v", res)
+	}
+	for _, hit := range res.Tools {
+		large := hit.Name == "publish-zeppelin"
+		if hit.Truncated != large || (hit.InputSchema == nil) != large || len(hit.Description) > 200 {
+			t.Errorf("wrong detail for %s: %+v", hit.Name, hit)
+		}
+		if large && !strings.Contains(hit.TSStub, "name: string") {
+			t.Errorf("a truncated tool must keep its parameters in the stub, got %q", hit.TSStub)
+		}
+	}
+
+	for _, req := range []sandbox.SearchToolsRequest{
+		{Query: "linear.publish-zeppelin"},
+		{Query: " linear.publish-zeppelin ", Server: "linear"},
+		{Query: "linear.publish-zeppelin", IncludeResources: true},
+	} {
+		res = search(req)
+		if len(res.Tools) != 1 || res.Note != "" || res.Tools[0].Truncated || res.Tools[0].InputSchema == nil ||
+			res.Tools[0].Description != strings.TrimSpace(longDesc) {
+			t.Errorf("%+v must return the complete tool alone, got %+v", req, res)
+		}
+	}
+
+	// The name of another server's tool is an ordinary query.
+	for _, hit := range search(sandbox.SearchToolsRequest{Query: "linear.publish-zeppelin", Server: "github"}).Tools {
+		if hit.Server != "github" {
+			t.Errorf("server filter ignored: %+v", hit)
+		}
+	}
+	if res = search(sandbox.SearchToolsRequest{Query: "list_zeppelin"}); len(res.Tools) < 2 {
+		t.Error("a bare tool name must stay a ranked search")
+	}
+}
+
 func TestSearchToolsIgnoresOfflineLiveServer(t *testing.T) {
 	tmp := t.TempDir()
 	m := manifest.DefaultManifest()

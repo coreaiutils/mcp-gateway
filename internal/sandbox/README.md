@@ -11,7 +11,7 @@
 - `[gateway.go:Gateway]` — core Code-Mode MCP gateway runtime.
 - `[gateway.go:NewGateway]` — initializes a `Gateway` from a `manifest.Manifest`, bootstrapping mock servers without spawning live upstreams.
 - `[gateway.go:Gateway.ResourceVersion]` — returns the index's monotonically increasing catalog version (`index.Version()`) for lock-free $O(1)$ resource-sync checks.
-- `[gateway.go:Gateway.SearchTools]` — lazily indexes target upstream servers concurrently and ranks tools/resources via inverted BM25 (`index.SearchFiltered`).
+- `[gateway.go:Gateway.SearchTools]` — lazily indexes target upstream servers concurrently and ranks tools/resources via inverted BM25 (`index.SearchFiltered`), truncating large tools. An exact full name returns that tool alone and complete.
 - `[runtime.go:Gateway.Execute]` — executes JavaScript in a fresh single-use `goja` VM with timeout, selective globals, policy enforcement, Copy-on-Write cache views, parallel fan-out, and Context Firewall offloading.
 - `[runtime.go:Gateway.ExecuteWithReadOnly]` — invokes `Execute` with a server-enforced per-call read-only override.
 - `[gateway.go:Gateway.ReloadManifest]` — hot-reloads manifest, policy engine, redactor, upstream server specs, and index configuration atomically without holding `g.mu` during mock bootstrap.

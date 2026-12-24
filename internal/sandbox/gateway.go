@@ -116,10 +116,14 @@ type SearchToolsRequest struct {
 	IncludeResources bool   `json:"include_resources,omitempty" jsonschema:"Also include MCP resources."`
 }
 
+const truncatedToolsNote = "Tools marked truncated omit input_schema and part of the description. " +
+	"Before calling one, search for its full_name to get both."
+
 // SearchToolsResult is the compact discovery payload returned by Gateway.SearchTools.
 type SearchToolsResult struct {
 	Query      string            `json:"query"`
 	Server     string            `json:"server,omitempty"`
+	Note       string            `json:"note,omitempty"`
 	Tools      []index.SearchHit `json:"tools"`
 	Resources  []index.SearchHit `json:"resources,omitempty"`
 	Warnings   []string          `json:"warnings,omitempty"`
@@ -749,7 +753,10 @@ func (g *Gateway) SearchTools(ctx context.Context, req SearchToolsRequest) (*Sea
 		toolHits     []index.SearchHit
 		resourceHits []index.SearchHit
 	)
-	if !req.IncludeResources {
+	exactHit, exact := g.index.FindByFullName(targets, strings.TrimSpace(req.Query))
+	if exact {
+		toolHits = []index.SearchHit{exactHit}
+	} else if !req.IncludeResources {
 		rawHits := g.index.SearchFiltered(req.Query, serverFilter, limit, false)
 		if len(rawHits) == 0 {
 			toolHits = []index.SearchHit{}
@@ -774,10 +781,20 @@ func (g *Gateway) SearchTools(ctx context.Context, req SearchToolsRequest) (*Sea
 		}
 	}
 
+	var note string
+	if !exact {
+		for i := range toolHits {
+			if toolHits[i].Truncate() {
+				note = truncatedToolsNote
+			}
+		}
+	}
+
 	wallMS := elapsedMS(start)
 	res := &SearchToolsResult{
 		Query:      req.Query,
 		Server:     serverFilter,
+		Note:       note,
 		Tools:      toolHits,
 		Resources:  resourceHits,
 		Warnings:   warnings,

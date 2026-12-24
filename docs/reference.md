@@ -24,7 +24,9 @@ Complete technical reference for [`mcpgw`](../README.md) (manifest schema `v1.0`
 Discovers upstream tools and (optionally) resources using Okapi BM25 lexical full-text ranking (keyword matching, not vector embeddings; English and PT-BR diacritic-insensitive) over an inverted postings index of lazily fetched upstream tool names, descriptions, schema fields, and optional resources.
 
 - **Arguments:** `query` (required; use `"*"` to browse), `server` (optional server filter), `limit` (default `10`, max `50`), `include_resources` (default `false`).
-- **Response:** `{ query, server?, tools[], resources?, warnings?, index_stats, wall_ms }`. Each tool hit includes a compact TypeScript stub (for example `github.list_issues({repo: string, state?: string}) // [read-only] ...`) and the tool's full `input_schema`. Unreachable upstreams add entries to `warnings[]` without failing discovery.
+- **Response:** `{ query, server?, note?, tools[], resources?, warnings?, index_stats, wall_ms }`. Each tool hit includes a compact TypeScript stub (for example `github.list_issues({repo: string, state?: string}) // [read-only] ...`) and the tool's `input_schema`. Unreachable upstreams add entries to `warnings[]` without failing discovery.
+- **Large tools:** if the catalog JSON of a tool exceeds 1000 bytes, its hit has `truncated: true`, no `input_schema`, and at most 200 characters of the description. The stub still lists the parameters. In that case, `note` explains how to get the rest.
+- **Complete schema:** search for the full name, such as `notion.notion-create-pages`. The response then holds only that tool, with nothing omitted.
 
 ### `execute`
 
