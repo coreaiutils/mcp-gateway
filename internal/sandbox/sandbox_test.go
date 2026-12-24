@@ -1958,3 +1958,77 @@ func TestExecuteLimitsEachCall(t *testing.T) {
 		}
 	})
 }
+
+func TestExecuteSurvivesAnotherProgramStopping(t *testing.T) {
+	const delay = 400 * time.Millisecond
+	setup := func(t *testing.T) *sandbox.Gateway {
+		t.Helper()
+		srv := mcp.NewServer(&mcp.Implementation{Name: "slow", Version: "1"}, nil)
+		mcp.AddTool(srv, &mcp.Tool{Name: "get_x", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+			func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "x"}}}, nil, nil
+			})
+		srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				if method == "tools/list" {
+					time.Sleep(delay)
+				}
+				return next(ctx, method, req)
+			}
+		})
+		m := manifest.DefaultManifest()
+		m.Gateway.BlobsDir = t.TempDir()
+		m.Gateway.TelemetryPath = ":memory:"
+		m.UpstreamServers["slow"] = &manifest.UpstreamServer{Transport: "stdio", Mode: "live", Command: manifest.CommandList{"in-memory"}}
+		gw, err := sandbox.NewGateway(t.Context(), m, sandbox.WithPoolOptions(upstream.WithTransportFactory(
+			func(context.Context, string, manifest.UpstreamServer) (mcp.Transport, error) {
+				ct, st := mcp.NewInMemoryTransports()
+				_, err := srv.Connect(t.Context(), st, nil)
+				return ct, err
+			})))
+		if err != nil {
+			t.Fatalf("NewGateway: %v", err)
+		}
+		t.Cleanup(func() { _ = gw.Close() })
+		gw.Pool().Mock().SetToolDelay("github__list_issues", delay)
+		return gw
+	}
+
+	for _, tc := range []struct {
+		name, code string
+		cancel     bool
+	}{
+		{"read, first runs out of time", `mcp.github.list_issues({}).length > 0`, false},
+		{"read, first is cancelled", `mcp.github.list_issues({}).length > 0`, true},
+		{"tool discovery, first runs out of time", `mcp.slow.get_x({}) === "x"`, false},
+		{"tool discovery, first is cancelled", `mcp.slow.get_x({}) === "x"`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := setup(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			first := sandbox.ExecuteRequest{Code: tc.code, ForceReadOnly: true}
+			if tc.cancel {
+				time.AfterFunc(delay/2, cancel)
+			} else {
+				first.TimeoutMS = int((delay / 2).Milliseconds())
+			}
+			firstErr := make(chan error, 1)
+			go func() {
+				_, err := gw.Execute(ctx, first)
+				firstErr <- err
+			}()
+			for gw.Pool().RPCCount() == 0 {
+				time.Sleep(time.Millisecond)
+			}
+
+			res, err := gw.Execute(t.Context(), sandbox.ExecuteRequest{Code: tc.code, ForceReadOnly: true})
+			if err != nil || res.Result != true {
+				t.Fatalf("got %+v, %v", res, err)
+			}
+			if err := <-firstErr; err == nil {
+				t.Fatal("the first program succeeded, want it to stop early")
+			}
+		})
+	}
+}

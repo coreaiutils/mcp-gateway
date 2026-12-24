@@ -826,17 +826,17 @@ func (g *Gateway) EnsureServerIndexed(ctx context.Context, server string) error 
 		return fmt.Errorf("%w: %q", upstream.ErrUnknownServer, server)
 	}
 
-	_, err, _ := g.indexSF.Do(server, func() (any, error) {
+	_, err := cache.Share(ctx, &g.indexSF, server, func() (struct{}, error) {
 		g.mu.RLock()
 		if g.indexedServers[server] {
 			g.mu.RUnlock()
-			return nil, nil
+			return struct{}{}, nil
 		}
 		g.mu.RUnlock()
 
 		tools, listErr := g.pool.ListTools(ctx, server)
 		if listErr != nil {
-			return nil, deadlineCause(ctx, listErr)
+			return struct{}{}, listErr
 		}
 
 		g.index.UpsertServerTools(server, tools)
@@ -847,7 +847,7 @@ func (g *Gateway) EnsureServerIndexed(ctx context.Context, server string) error 
 		}
 		g.recomputeAllIndexedLocked(curSnap)
 		g.mu.Unlock()
-		return nil, nil
+		return struct{}{}, nil
 	})
 	return err
 }
@@ -869,17 +869,17 @@ func (g *Gateway) ensureServerResourcesIndexed(ctx context.Context, server strin
 		return fmt.Errorf("%w: %q", upstream.ErrUnknownServer, server)
 	}
 
-	_, err, _ := g.resIndexSF.Do(server, func() (any, error) {
+	_, err := cache.Share(ctx, &g.resIndexSF, server, func() (struct{}, error) {
 		g.mu.RLock()
 		if g.indexedRes[server] {
 			g.mu.RUnlock()
-			return nil, nil
+			return struct{}{}, nil
 		}
 		g.mu.RUnlock()
 
 		resources, listErr := g.pool.ListResources(ctx, server)
 		if listErr != nil {
-			return nil, listErr
+			return struct{}{}, listErr
 		}
 
 		g.index.UpsertServerResources(server, resources)
@@ -890,7 +890,7 @@ func (g *Gateway) ensureServerResourcesIndexed(ctx context.Context, server strin
 		}
 		g.recomputeAllIndexedLocked(curSnap)
 		g.mu.Unlock()
-		return nil, nil
+		return struct{}{}, nil
 	})
 	return err
 }
