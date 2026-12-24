@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -420,6 +421,7 @@ func TestWatcherHotReloadAndInvalidRejection(t *testing.T) {
 		t.Fatalf("Save initial: %v", err)
 	}
 
+	const debounce = 50 * time.Millisecond
 	reloadedCh := make(chan *Manifest, 4)
 	var reloadCount atomic.Int32
 	var logBuf syncBuffer
@@ -431,7 +433,7 @@ func TestWatcherHotReloadAndInvalidRejection(t *testing.T) {
 			reloadCount.Add(1)
 			reloadedCh <- m
 		},
-		WithDebounce(50*time.Millisecond),
+		WithDebounce(debounce),
 		WithLogger(logger),
 	)
 	if err != nil {
@@ -447,7 +449,28 @@ func TestWatcherHotReloadAndInvalidRejection(t *testing.T) {
 		}
 	}()
 
+	// waitReload returns once want is loaded. A slow machine can spread writes and
+	// events past the debounce window, so reloads named in stale may come first.
+	waitReload := func(want string, stale ...string) {
+		t.Helper()
+		timeout := time.After(2 * time.Second)
+		for {
+			select {
+			case got := <-reloadedCh:
+				if got.Gateway.Name == want {
+					return
+				}
+				if !slices.Contains(stale, got.Gateway.Name) {
+					t.Fatalf("reloaded Gateway.Name = %q, want %q", got.Gateway.Name, want)
+				}
+			case <-timeout:
+				t.Fatalf("timed out waiting for reload of %q; logs:\n%s", want, logBuf.String())
+			}
+		}
+	}
+
 	// Trigger two rapid valid saves; debounce should coalesce into a reload with "gen-2b".
+	savesStart := time.Now()
 	m2a := DefaultManifest()
 	m2a.Gateway.Name = "gen-2a"
 	if err := Save(manifestPath, m2a); err != nil {
@@ -459,13 +482,11 @@ func TestWatcherHotReloadAndInvalidRejection(t *testing.T) {
 		t.Fatalf("Save gen-2b: %v", err)
 	}
 
-	select {
-	case got := <-reloadedCh:
-		if got.Gateway.Name != "gen-2b" {
-			t.Errorf("reloaded Gateway.Name = %q, want gen-2b", got.Gateway.Name)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for first hot reload; logs:\n%s", logBuf.String())
+	// Coalescing is only guaranteed when both saves fit in one debounce window.
+	if time.Since(savesStart) < debounce {
+		waitReload("gen-2b")
+	} else {
+		waitReload("gen-2b", "gen-2a")
 	}
 
 	// Write an invalid manifest; callback must NOT fire and watcher must stay alive.
@@ -473,11 +494,12 @@ func TestWatcherHotReloadAndInvalidRejection(t *testing.T) {
 		t.Fatalf("write invalid manifest: %v", err)
 	}
 
-	select {
-	case unexpected := <-reloadedCh:
-		t.Fatalf("unexpected reload callback for invalid manifest: %+v", unexpected)
-	case <-time.After(250 * time.Millisecond):
-		// Expected: no callback fired.
+	rejectDeadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(logBuf.String(), "ignoring invalid manifest reload") {
+		if time.Now().After(rejectDeadline) {
+			t.Fatalf("timed out waiting for invalid reload warning; logs:\n%s", logBuf.String())
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 
 	// Subsequent valid save must still reload cleanly.
@@ -487,18 +509,8 @@ func TestWatcherHotReloadAndInvalidRejection(t *testing.T) {
 		t.Fatalf("Save gen-3: %v", err)
 	}
 
-	select {
-	case got := <-reloadedCh:
-		if got.Gateway.Name != "gen-3" {
-			t.Errorf("reloaded Gateway.Name = %q, want gen-3", got.Gateway.Name)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for recovery hot reload; logs:\n%s", logBuf.String())
-	}
-
-	if !strings.Contains(logBuf.String(), "ignoring invalid manifest reload") {
-		t.Errorf("expected warning log for invalid reload, got logs:\n%s", logBuf.String())
-	}
+	// Any callback for the invalid manifest would arrive first and fail here.
+	waitReload("gen-3", "gen-2b")
 }
 
 func TestUnknownKeyRejectionAndLegacyCompat(t *testing.T) {

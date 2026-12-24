@@ -9,7 +9,7 @@ Index of architecture, performance, and integration design documents for `mcpgw`
 
 ## Reference Documentation
 
-- [reference.md](../reference.md) — Complete `mcpgw` (`v0.1.0`) reference manual: `search_tools` & `execute` contract, CLI & daemon lifecycle, OpenTelemetry instruments, `v1.0` manifest & policy schema, security & trust boundaries, global invariants/side effects, and historical 5-server live benchmarks.
+- [reference.md](../reference.md) — Complete `mcpgw` reference manual: `search_tools` & `execute` contract, CLI & daemon lifecycle, OpenTelemetry instruments, `v1.0` manifest & policy schema, security & trust boundaries, global invariants/side effects, and historical 5-server live benchmarks.
 
 ## Architecture Diagrams
 
