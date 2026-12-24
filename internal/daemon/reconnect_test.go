@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -324,7 +325,7 @@ func TestShimFailsInFlightRequestsWithoutResending(t *testing.T) {
 	for range 2 {
 		got := s.receive()
 		rpcErr, ok := got["error"].(map[string]any)
-		if !ok || !strings.Contains(rpcErr["message"].(string), "may or may not have run") {
+		if !ok || !strings.Contains(rpcErr["message"].(string), "daemon stopped before answering; this request may or may not have run") {
 			t.Fatalf("in-flight request got %v, want an error", got)
 		}
 		failed[got["id"]] = true
@@ -351,6 +352,33 @@ func TestShimFailsInFlightRequestsWithoutResending(t *testing.T) {
 	}
 	if got := s.receive(); got["id"] != float64(4) || got["result"] == nil {
 		t.Fatalf("request after reconnecting = %v", got)
+	}
+}
+
+func TestShimBlamesClosedInputForMissingAnswers(t *testing.T) {
+	s := newRawShim(t)
+	conn := s.handshake()
+	for _, line := range []string{`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`, `{"jsonrpc":"2.0","id":2,"method":"tools/call"}`} {
+		s.send(line)
+		conn.expect(line)
+	}
+	_ = s.stdin.Close()
+	if _, err := conn.r.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("daemon read %v, want the end of the input", err)
+	}
+
+	conn.reply(`{"jsonrpc":"2.0","id":1,"result":{}}`)
+	if got := s.receive(); got["id"] != float64(1) || got["result"] == nil {
+		t.Fatalf("an answer that still arrives = %v", got)
+	}
+	_ = conn.Close()
+	got := s.receive()
+	rpcErr, _ := got["error"].(map[string]any)
+	if msg, _ := rpcErr["message"].(string); got["id"] != float64(2) || !strings.Contains(msg, "client closed its input") {
+		t.Fatalf("unanswered request = %v", got)
+	}
+	if err := <-s.done; err != nil {
+		t.Fatalf("ConnectStdio: %v", err)
 	}
 }
 

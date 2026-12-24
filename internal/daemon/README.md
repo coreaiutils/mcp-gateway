@@ -42,7 +42,7 @@ Shared local daemon host and stdio-to-UDS client shim for `mcpgw`. The daemon mu
 - `[shim.go:openDaemonLog]` — Moves a log over 10 MiB to `daemon.log.1` before a daemon starts.
 - `[shim.go:dialOrDaemonExit]` — Before spawning, waits until no process holds `daemon.lock` or a daemon accepts connections, because a stopping daemon closes its sockets before it releases the lock.
 - `[bridge.go:bridgeStdio]` — Relays whole JSON-RPC messages and outlives daemon connections; returns when `stdin` ends (after `conn.CloseWrite()` and the daemon's remaining answers), when `stdout` fails, or when `ctx` ends.
-- `[bridge.go:bridge.deliver]` — Reconnects only for requests, and resends a request only when its write was cut before the last byte. Delivered requests that lose their connection get a JSON-RPC error (`-32000`) and are never resent.
+- `[bridge.go:bridge.deliver]` — Reconnects only for requests, and resends a request only when its write was cut before the last byte. Delivered requests that lose their connection get a JSON-RPC error (`-32000`), which says whether the daemon stopped or the client closed `stdin` first, and are never resent.
 - `[bridge.go:bridge.reconnect]` — Waits for the old connection's `receive` to finish, replays the client's `initialize` and `notifications/initialized`, drops the duplicate `initialize` answer, and announces `tools/list_changed` and `resources/list_changed`.
 
 ## Side Effects
