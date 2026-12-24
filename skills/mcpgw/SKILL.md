@@ -61,7 +61,7 @@ Global flags on every command: `-v`/`--verbose` (debug logs to `stderr`), `--ver
 
 Clients interact with `mcpgw` exclusively through two MCP tools:
 
-- **`search_tools`**: `{ query, server?, limit?, include_resources? }` — BM25 keyword search (use `query: "*"` to browse; `limit` defaults to `10`, max `50`). Returns TypeScript call stubs, full `input_schema`, optional `resources[]`, and per-server `warnings[]` without failing discovery when one upstream is offline.
+- **`search_tools`**: `{ query, server?, limit?, include_resources? }` — BM25 keyword search (use `query: "*"` to browse; `limit` defaults to `10`, max `50`). Returns TypeScript call stubs, `input_schema` (omitted from hits marked `truncated`: search for the `full_name`, such as `notion.notion-create-pages`, to get the complete tool), optional `resources[]`, and per-server `warnings[]` without failing discovery when one upstream is offline.
 - **`execute`**: `{ code, dry_run?, timeout_ms? }` — Runs strict-mode JavaScript in a fresh single-use `goja` VM (timeout defaults to `gateway.sandbox_timeout` = `30s`, capped at `300000` ms; 256-frame call-stack cap; no Node/Web APIs like `fetch` or `fs`). Returns `{ result, logs?, offloaded?, dry_run?, dry_run_calls?, upstream_rpcs, cache_hits, blob_offloads, invalidated_servers?, wall_ms }`.
 
 ```javascript

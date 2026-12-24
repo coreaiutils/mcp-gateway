@@ -23,6 +23,9 @@ const (
 	maxStubProps       = 8
 	maxStubDescRunes   = 120
 	maxStubEnumDisplay = 4
+	// maxFullHitBytes is the largest catalog JSON of a tool that SearchHit.Truncate keeps whole.
+	maxFullHitBytes       = 1000
+	maxTruncatedDescRunes = 200
 )
 
 // ToolEntry represents a single indexed upstream MCP tool with auto-classified
@@ -36,6 +39,8 @@ type ToolEntry struct {
 	ReadOnly    bool           `json:"read_only"`
 	Destructive bool           `json:"destructive"`
 	TSStub      string         `json:"ts_stub"`
+
+	catalogBytes int // JSON size of the tool in a classic catalog.
 }
 
 // ResourceEntry represents a single indexed upstream MCP resource.
@@ -61,6 +66,21 @@ type SearchHit struct {
 	URI         string         `json:"uri,omitempty"`
 	MimeType    string         `json:"mime_type,omitempty"`
 	InputSchema map[string]any `json:"input_schema,omitempty"`
+	Truncated   bool           `json:"truncated,omitzero"`
+
+	catalogBytes int
+}
+
+// Truncate drops the schema and shortens the description of a large tool, and reports whether
+// it did. A few large tools would otherwise fill the context that search_tools exists to save.
+func (h *SearchHit) Truncate() bool {
+	if h.catalogBytes <= maxFullHitBytes {
+		return false
+	}
+	h.Description = compactDescription(h.Description, maxTruncatedDescRunes)
+	h.InputSchema = nil
+	h.Truncated = true
+	return true
 }
 
 // IndexStats reports counts of indexed servers, tools, and resources.
@@ -234,6 +254,7 @@ func (idx *Index) refreshStatsLocked() {
 	})
 }
 
+// computeServerSchemaElemBytes also records the size of each entry in its catalogBytes.
 func computeServerSchemaElemBytes(entries []ToolEntry) int {
 	if len(entries) == 0 {
 		return 0
@@ -250,6 +271,7 @@ func computeServerSchemaElemBytes(entries []ToolEntry) int {
 		var err error
 		buf, err = segjson.Append(buf[:0], payload, segjson.EscapeHTML|segjson.SortMapKeys)
 		if err == nil {
+			t.catalogBytes = len(buf)
 			total += len(buf)
 		}
 	}
@@ -547,6 +569,16 @@ func (idx *Index) GetTool(server, tool string) (ToolEntry, bool) {
 		return entry, true
 	}
 	return ToolEntry{}, false
+}
+
+// FindByFullName returns the tool of one of servers whose full name ("server.tool") is fullName.
+func (idx *Index) FindByFullName(servers []string, fullName string) (SearchHit, bool) {
+	for _, server := range servers {
+		if entry, ok := idx.GetTool(server, fullName); ok && strings.EqualFold(entry.FullName, fullName) {
+			return toolToSearchHit(entry, 1.0), true
+		}
+	}
+	return SearchHit{}, false
 }
 
 // GetResourceByURI performs an O(1) lookup for an indexed upstream resource by URI.
@@ -1118,21 +1150,25 @@ func fillResourceTermFreqs(r ResourceEntry, tf map[string]float64) float64 {
 	return docLen
 }
 
+func toolToSearchHit(t ToolEntry, score float64) SearchHit {
+	return SearchHit{
+		Kind:         "tool",
+		Score:        score,
+		Server:       t.Server,
+		Name:         t.Name,
+		FullName:     t.FullName,
+		Description:  t.Description,
+		ReadOnly:     t.ReadOnly,
+		Destructive:  t.Destructive,
+		TSStub:       t.TSStub,
+		InputSchema:  t.InputSchema,
+		catalogBytes: t.catalogBytes,
+	}
+}
+
 func docToSearchHit(doc *indexedDoc, score float64) SearchHit {
 	if doc.kind == "tool" {
-		t := doc.tool
-		return SearchHit{
-			Kind:        "tool",
-			Score:       score,
-			Server:      t.Server,
-			Name:        t.Name,
-			FullName:    t.FullName,
-			Description: t.Description,
-			ReadOnly:    t.ReadOnly,
-			Destructive: t.Destructive,
-			TSStub:      t.TSStub,
-			InputSchema: t.InputSchema,
-		}
+		return toolToSearchHit(doc.tool, score)
 	}
 	r := doc.resource
 	return SearchHit{
@@ -1150,9 +1186,9 @@ func docToSearchHit(doc *indexedDoc, score float64) SearchHit {
 // Combined with BuildExecuteDescription, total schema overhead stays fixed and compact
 // regardless of whether 5 or 5,000 upstream tools are indexed.
 func BuildSearchToolsDescription() string {
-	return "Discover indexed upstream MCP tools and resources before calling execute. " +
-		"Returns compact TS stubs (server.tool({params}) // [read-only|mutating]) and URIs. " +
-		"Use query=\"*\" with optional server to browse."
+	return "Find upstream MCP tools and resources before calling execute. " +
+		"Returns TS stubs (server.tool({params}) // [read-only|mutating]) and URIs. " +
+		"Query \"*\" to browse, or a full tool name for its complete schema."
 }
 
 // BuildExecuteDescription returns the strictly O(1) tool description for execute.
