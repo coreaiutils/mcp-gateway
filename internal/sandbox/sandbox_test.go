@@ -1749,3 +1749,98 @@ func TestExecuteCancellationNamesUnfinishedCall(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestParallelSettledKeepsPartialResults(t *testing.T) {
+	const failed = "linear.list_tasks: HTTP 408 Request Timeout"
+	setup := func(t *testing.T) *sandbox.Gateway {
+		gw := newTestGateway(t)
+		gw.Pool().Mock().SetToolError("linear__list_tasks", errors.New("HTTP 408 Request Timeout"))
+		return gw
+	}
+	run := func(t *testing.T, gw *sandbox.Gateway, req sandbox.ExecuteRequest) *sandbox.ExecuteResult {
+		t.Helper()
+		res, err := gw.Execute(t.Context(), req)
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		return res
+	}
+	// summary returns "ok" or the error of each item, separated by "|".
+	const summary = `.map(r => r.ok ? (r.value !== undefined && !("error" in r) ? "ok" : "bad") : r.error).join("|")`
+
+	for _, tc := range []struct{ name, code, want string }{
+		{"some fail", `mcp.parallel([{call: "github.list_issues"}, {call: "linear.list_tasks"}, {call: "prometheus.list_alerts"}], {settled: true})` + summary, "ok|" + failed + "|ok"},
+		{"only call fails", `mcp.parallel([{call: "linear.list_tasks"}], {settled: true})` + summary, failed},
+		{"unknown server", `mcp.parallel([{call: "nope.get"}, {call: "github.list_issues"}], {settled: true})` + summary, `upstream: unknown server: "nope"|ok`},
+		{"with a limit", `mcp.parallel([{call: "linear.list_tasks"}, {call: "github.list_issues"}, {call: "prometheus.list_alerts"}], {settled: true, concurrency: 1})` + summary, failed + "|ok|ok"},
+		{"empty", `mcp.parallel([], {settled: true}).length`, "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if res := run(t, setup(t), sandbox.ExecuteRequest{Code: tc.code}); fmt.Sprint(res.Result) != tc.want {
+				t.Fatalf("got %v, want %s", res.Result, tc.want)
+			}
+		})
+	}
+
+	t.Run("default still throws", func(t *testing.T) {
+		for _, opts := range []string{"", ", {}", ", {settled: false}"} {
+			_, err := setup(t).Execute(t.Context(), sandbox.ExecuteRequest{
+				Code: `mcp.parallel([{call: "github.list_issues"}, {call: "linear.list_tasks"}]` + opts + `)`,
+			})
+			if err == nil || err.Error() != failed {
+				t.Fatalf("options %q: got %v, want %s", opts, err, failed)
+			}
+		}
+	})
+
+	t.Run("read-only mode still blocks writes", func(t *testing.T) {
+		gw := setup(t)
+		res := run(t, gw, sandbox.ExecuteRequest{
+			Code:          `mcp.parallel([{call: "linear.update_task_status"}, {call: "github.list_issues"}], {settled: true})` + summary,
+			ForceReadOnly: true,
+		})
+		got := fmt.Sprint(res.Result)
+		if !strings.HasPrefix(got, "policy: mutations blocked") || !strings.HasSuffix(got, "|ok") {
+			t.Fatalf("got %s", got)
+		}
+		if res.UpstreamRPCs != 1 || strings.Contains(strings.Join(gw.Pool().RPCHistory(), " "), "update_task_status") {
+			t.Fatalf("blocked write reached the upstream: %v", gw.Pool().RPCHistory())
+		}
+	})
+
+	t.Run("cache hits", func(t *testing.T) {
+		gw := setup(t)
+		run(t, gw, sandbox.ExecuteRequest{Code: `mcp.github.list_issues({})`})
+		res := run(t, gw, sandbox.ExecuteRequest{Code: `
+			const [a, b] = mcp.parallel([{call: "github.list_issues"}, {call: "nope.get"}], {settled: true});
+			a.value[0].id = "changed";
+			return a.ok && !b.ok && a.value[0].id;`})
+		if fmt.Sprint(res.Result) != "changed" || res.CacheHits != 1 || res.UpstreamRPCs != 0 {
+			t.Fatalf("got %+v", res)
+		}
+		res = run(t, gw, sandbox.ExecuteRequest{Code: `mcp.github.list_issues({})[0].id`})
+		if fmt.Sprint(res.Result) == "changed" {
+			t.Fatal("a program changed the cached value")
+		}
+	})
+
+	t.Run("timeout still fails the program", func(t *testing.T) {
+		gw := setup(t)
+		gw.Pool().Mock().SetToolDelay("github__list_issues", time.Minute)
+		// The deadline counts compilation but the timer does not, so slow compilation leaves time to return after it.
+		slowToCompile := strings.Repeat("0;", 100_000)
+		_, err := gw.Execute(t.Context(), sandbox.ExecuteRequest{
+			Code:      slowToCompile + `return mcp.parallel([{call: "github.list_issues"}, {call: "prometheus.list_alerts"}], {settled: true});`,
+			TimeoutMS: 1000,
+		})
+		if !errors.Is(err, sandbox.ErrExecutionTimeout) || !strings.Contains(err.Error(), "while waiting for github.list_issues (") {
+			t.Fatalf("got %v", err)
+		}
+	})
+
+	t.Run("malformed spec still throws", func(t *testing.T) {
+		if _, err := setup(t).Execute(t.Context(), sandbox.ExecuteRequest{Code: `mcp.parallel([{call: "github"}], {settled: true})`}); err == nil {
+			t.Fatal("expected an error")
+		}
+	})
+}
