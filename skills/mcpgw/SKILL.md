@@ -80,6 +80,8 @@ const [ghIssues, linearTasks] = mcp.parallel(
   ],
   { concurrency: 8 }
 );
+//    With { settled: true }, a failed call does not discard the others:
+//    each item is { ok: true, value } or { ok: false, error }.
 
 // 4. Read upstream MCP resources (returns text string, or blob descriptor for binary MIME)
 const runbook = resources.read("sre_kb", "runbook://oncall");

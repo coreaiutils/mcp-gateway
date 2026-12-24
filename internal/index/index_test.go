@@ -590,7 +590,7 @@ func TestDescriptionsCompactAndDocumentAllAPIs(t *testing.T) {
 
 	sDesc := BuildSearchToolsDescription()
 	eDesc := BuildExecuteDescription()
-	for _, needle := range []string{"mcp.parallel", "mcp.call", "blobs.readJSON", "resources.read", "blobs.read"} {
+	for _, needle := range []string{"mcp.parallel", "settled", "mcp.call", "blobs.readJSON", "resources.read", "blobs.read"} {
 		if !strings.Contains(eDesc, needle) {
 			t.Errorf("BuildExecuteDescription() missing %q: %q", needle, eDesc)
 		}

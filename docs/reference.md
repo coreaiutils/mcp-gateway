@@ -53,6 +53,13 @@ const [a, b] = mcp.parallel(
   { concurrency: 8 }
 );
 
+// Keep the results that arrived when another call fails
+const [open, team] = mcp.parallel(
+  [{ call: "github.list_issues" }, { call: "linear.list_tasks" }],
+  { settled: true }
+);
+if (!team.ok) console.warn(team.error); // "linear.list_tasks: HTTP 408 Request Timeout"
+
 // Upstream MCP resources (returns text string, or blob ref map for binary MIME types)
 const doc = resources.read("sre_kb", "runbook://oncall");
 
@@ -66,6 +73,7 @@ return { count: issues.length, sample: a[0] };
 ```
 
 - **Concurrency note:** `mcp.<server>.<tool>()` and `mcp.call()` block synchronously on the single `goja` thread. Wrapping them in `Promise.all([...])` runs them **sequentially**; use `mcp.parallel([...])` for concurrent upstream calls (with a synchronous warm-cache fast path and serialized JS VM access).
+- **Partial results:** By default, one failed call makes `mcp.parallel` throw, and calls still running are cancelled. With `{ settled: true }`, every call runs to the end and each item is `{ ok: true, value }` or `{ ok: false, error }`, in the order of the specs. This includes calls blocked by policy and unknown servers. A malformed spec still throws, and so does running out of `timeout_ms`.
 - **`dry_run: true` behavior:** Read-only tools execute normally (live or cached). Mutating tools perform zero upstream RPCs, record an entry in `dry_run_calls[]`, and return `{ dry_run: true, server, tool, args }`. Scripts that read real return fields from a mutating call (for example `ticket.id`) will see `undefined` or throw before reaching subsequent mutations.
 - **Errors name the call:** A failed upstream call is reported as `<server>.<tool>: <error>`, or `resources.read(<server>): <error>`. When `execute` times out or is cancelled, the error lists the calls that were still running: `sandbox: execution timeout after 15s while waiting for github.list_issues (14.2s): context deadline exceeded`. The gateway does not add the arguments, but an upstream error may contain them.
 - **Context Firewall (two distinct mechanisms):**

@@ -1195,7 +1195,7 @@ func BuildSearchToolsDescription() string {
 // Combined with BuildSearchToolsDescription, total schema overhead stays strictly O(1).
 func BuildExecuteDescription() string {
 	return "Run sandboxed JS calling upstream tools via mcp.<server>.<tool>(args), mcp.call(server, tool, args), " +
-		"or concurrent mcp.parallel([{call, args}]). Read resources via resources.read(server, uri) and blobs via " +
+		"or concurrent mcp.parallel([{call, args}]); add {settled: true} to get {ok, value|error} per call. Read resources via resources.read(server, uri) and blobs via " +
 		"blobs.read(path) / blobs.readJSON(path). Filter/aggregate in JS and return compact JSON; large outputs offload to blobs. " +
 		"Set dry_run: true to preview mutations."
 }

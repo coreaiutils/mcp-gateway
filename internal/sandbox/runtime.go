@@ -746,7 +746,7 @@ func (rt *execRuntime) startCall(name string) *upstreamCall {
 
 // endCall forgets c, unless it failed because the program ran out of time or was cancelled.
 func (rt *execRuntime) endCall(c *upstreamCall, err error) {
-	cutShort := err != nil && (rt.checkNotAborted(rt.baseCtx) != nil || !time.Now().Before(rt.deadline))
+	cutShort := err != nil && rt.stopErr() != nil
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if cutShort {
@@ -818,6 +818,17 @@ func (rt *execRuntime) checkNotAborted(ctx context.Context) error {
 	}
 	if rt.pt != nil && rt.pt.fired.Load() {
 		return ErrExecutionTimeout
+	}
+	return nil
+}
+
+// stopErr reports why the program has to stop. The deadline passes slightly before the timer fires.
+func (rt *execRuntime) stopErr() error {
+	if err := rt.checkNotAborted(rt.baseCtx); err != nil {
+		return err
+	}
+	if !time.Now().Before(rt.deadline) {
+		return context.DeadlineExceeded
 	}
 	return nil
 }
@@ -1559,12 +1570,16 @@ func (rt *execRuntime) jsParallel(call goja.FunctionCall) goja.Value {
 	}
 
 	concurrency := defaultParallelConcurrency
+	settled := false
 	if len(call.Arguments) >= 2 && call.Arguments[1] != nil && !goja.IsUndefined(call.Arguments[1]) && !goja.IsNull(call.Arguments[1]) {
 		if optsObj, ok := call.Arguments[1].(*goja.Object); ok && optsObj != nil && optsObj.ClassName() != "Array" {
 			if rawConc := optsObj.Get("concurrency"); rawConc != nil && !goja.IsUndefined(rawConc) && !goja.IsNull(rawConc) {
 				if n, ok := toInt(rawConc.Export()); ok && n > 0 {
 					concurrency = n
 				}
+			}
+			if v := optsObj.Get("settled"); v != nil {
+				settled = v.ToBoolean()
 			}
 		}
 	}
@@ -1635,18 +1650,31 @@ func (rt *execRuntime) jsParallel(call goja.FunctionCall) goja.Value {
 	effectiveReadOnly := rt.forceReadOnly || snap.effectiveReadOnly
 	results := make([]any, specLen)
 
+	// succeed and fail store the outcome of one call. Without settled, any failure throws.
+	succeed := func(i int, val any) {
+		if settled {
+			val = map[string]any{"ok": true, "value": val}
+		}
+		results[i] = val
+	}
+	fail := func(i int, err error) {
+		if !settled {
+			panic(rt.vm.NewGoError(err))
+		}
+		results[i] = map[string]any{"ok": false, "error": err.Error()}
+	}
+
 	var stackMisses [8]int
 	misses := stackMisses[:0]
 	localHits := 0
+	defer func() { rt.cacheHits.Add(int64(localHits)) }()
 
 	for i := 0; i < specLen; i++ {
 		sp := specs[i]
 		srvEntry, ok := snap.servers[sp.Server]
 		if !ok || srvEntry == nil {
-			if localHits > 0 {
-				rt.cacheHits.Add(int64(localHits))
-			}
-			panic(rt.vm.NewGoError(rt.gw.redactError(fmt.Errorf("%w: %q", upstream.ErrUnknownServer, sp.Server))))
+			fail(i, rt.gw.redactError(fmt.Errorf("%w: %q", upstream.ErrUnknownServer, sp.Server)))
+			continue
 		}
 		rt.gw.clearOfflineCooldown(sp.Server)
 
@@ -1670,24 +1698,18 @@ func (rt *execRuntime) jsParallel(call goja.FunctionCall) goja.Value {
 		}
 
 		if err := snap.policy.EvaluateTool(sp.Server, sp.Tool, isReadOnly, srvEntry.cfg, effectiveReadOnly, rt.dryRun); err != nil {
-			if localHits > 0 {
-				rt.cacheHits.Add(int64(localHits))
-			}
-			panic(rt.vm.NewGoError(rt.gw.redactError(err)))
+			fail(i, rt.gw.redactError(err))
+			continue
 		}
 
 		if isReadOnly && srvEntry.cacheTTL > 0 {
 			if val, hit := rt.gw.cache.PeekShared(sp.Server, sp.Tool, sp.Args); hit {
-				results[i] = val
+				succeed(i, val)
 				localHits++
 				continue
 			}
 		}
 		misses = append(misses, i)
-	}
-
-	if localHits > 0 {
-		rt.cacheHits.Add(int64(localHits))
 	}
 
 	switch len(misses) {
@@ -1698,9 +1720,10 @@ func (rt *execRuntime) jsParallel(call goja.FunctionCall) goja.Value {
 		sp := specs[idx]
 		val, err := rt.execSingleTool(rt.baseCtx, sp.Server, sp.Tool, sp.Args)
 		if err != nil {
-			panic(rt.vm.NewGoError(err))
+			fail(idx, err)
+		} else {
+			succeed(idx, val)
 		}
-		results[idx] = val
 	default:
 		// Execute remaining misses/mutations concurrently in pure Go (never touching rt.vm).
 		eg, egCtx := errgroup.WithContext(rt.baseCtx)
@@ -1710,14 +1733,25 @@ func (rt *execRuntime) jsParallel(call goja.FunctionCall) goja.Value {
 			spec := specs[slotIdx]
 			eg.Go(func() error {
 				val, err := rt.execSingleTool(egCtx, spec.Server, spec.Tool, spec.Args)
-				if err != nil {
+				switch {
+				case err == nil:
+					succeed(slotIdx, val)
+				case settled:
+					fail(slotIdx, err)
+				default:
 					return err
 				}
-				results[slotIdx] = val
 				return nil
 			})
 		}
 		if err := eg.Wait(); err != nil {
+			panic(rt.vm.NewGoError(err))
+		}
+	}
+
+	if settled {
+		// Running out of time fails the whole program, as it does everywhere else.
+		if err := rt.stopErr(); err != nil {
 			panic(rt.vm.NewGoError(err))
 		}
 	}
