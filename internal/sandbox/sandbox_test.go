@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1672,5 +1673,79 @@ func TestRound2SlabAndSparseCOWSliceIsolation(t *testing.T) {
 		if m2["tag0"] != "t-0" || m2["probeTag"] != tc.wantTag || fmt.Sprint(m2["idx0"]) != "0" {
 			t.Fatalf("cache corruption on %s slice: %+v", tc.size, m2)
 		}
+	}
+}
+
+func TestExecuteErrorsNameTheCall(t *testing.T) {
+	boom := errors.New("HTTP 408 Request Timeout")
+	setup := func(m *upstream.MockBackend) {
+		m.SetToolError("github__list_issues", boom)
+		m.SetToolError("linear__update_task_status", boom)
+		m.SetResourceError("runbook://oncall", boom)
+	}
+	for _, tc := range []struct{ name, code, want string }{
+		{"read", `return mcp.github.list_issues({});`, "github.list_issues"},
+		{"write", `return mcp.linear.update_task_status({title: "x"});`, "linear.update_task_status"},
+		{"await", `return await mcp.call("github", "list_issues", {});`, "github.list_issues"},
+		{"parallel", `return mcp.parallel([{call: "linear.list_tasks"}, {call: "github.list_issues"}]);`, "github.list_issues"},
+		{"resource", `return resources.read("sre_kb", "runbook://oncall");`, "resources.read(sre_kb)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := newTestGateway(t)
+			setup(gw.Pool().Mock())
+			_, err := gw.Execute(t.Context(), sandbox.ExecuteRequest{Code: tc.code})
+			if want := tc.want + ": " + boom.Error(); err == nil || err.Error() != want {
+				t.Fatalf("got %v, want %q", err, want)
+			}
+			if !errors.Is(err, boom) {
+				t.Fatalf("%v does not wrap the upstream error", err)
+			}
+		})
+	}
+}
+
+func TestExecuteTimeoutNamesUnfinishedCalls(t *testing.T) {
+	const (
+		issues = `github\.list_issues \(\d+\.\ds\)`
+		tasks  = `linear\.list_tasks \(\d+\.\ds\)`
+	)
+	for _, tc := range []struct{ name, code, waiting string }{
+		{"one call", `return mcp.github.list_issues({});`, " while waiting for " + issues},
+		{"await", `return await mcp.call("github", "list_issues", {});`, " while waiting for " + issues},
+		{
+			"parallel",
+			`return mcp.parallel([{call: "github.list_issues"}, {call: "linear.list_tasks"}, {call: "prometheus.list_alerts"}]);`,
+			" while waiting for (" + issues + ", " + tasks + "|" + tasks + ", " + issues + ")",
+		},
+		{"only the running call", `mcp.prometheus.list_alerts({}); return mcp.github.list_issues({});`, " while waiting for " + issues},
+		{"failed call", `try { mcp.linear.update_task_status({}); } catch {} while (true) {}`, ""},
+		{"no call", `while (true) {}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := newTestGateway(t)
+			m := gw.Pool().Mock()
+			m.SetToolDelay("github__list_issues", time.Minute)
+			m.SetToolDelay("linear__list_tasks", time.Minute)
+			m.SetToolError("linear__update_task_status", errors.New("boom"))
+			_, err := gw.Execute(t.Context(), sandbox.ExecuteRequest{Code: tc.code, TimeoutMS: 150})
+			if !errors.Is(err, sandbox.ErrExecutionTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("got %v, want a timeout", err)
+			}
+			want := `^sandbox: execution timeout after 150ms` + tc.waiting + `: context deadline exceeded$`
+			if !regexp.MustCompile(want).MatchString(err.Error()) {
+				t.Fatalf("got %q, want %s", err, want)
+			}
+		})
+	}
+}
+
+func TestExecuteCancellationNamesUnfinishedCall(t *testing.T) {
+	gw := newTestGateway(t)
+	gw.Pool().Mock().SetToolDelay("github__list_issues", time.Minute)
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	_, err := gw.Execute(ctx, sandbox.ExecuteRequest{Code: `return mcp.github.list_issues({});`})
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "cancelled while waiting for github.list_issues (") {
+		t.Fatalf("got %v", err)
 	}
 }
