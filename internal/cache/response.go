@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -631,12 +632,9 @@ func (c *ResponseCache) slowFetch(
 	fetcher func(context.Context) (any, error),
 	cloneResult bool,
 ) (val any, hit bool, err error) {
-	fetchCtx := ctx
-	if ctx.Done() != nil {
-		// Detach caller cancellation so one canceled caller cannot poison coalesced healthy waiters;
-		// each caller still observes its own ctx.Done() promptly via select below.
-		fetchCtx = context.WithoutCancel(ctx)
-	}
+	// Detach caller cancellation so one canceled caller cannot poison coalesced healthy waiters;
+	// each caller still observes its own ctx.Done() promptly in Share.
+	fetchCtx := context.WithoutCancel(ctx)
 
 	// Keyed by generation so a read that starts after an invalidation cannot join a fetch
 	// that started before it.
@@ -646,7 +644,7 @@ func (c *ResponseCache) slowFetch(
 	c.mu.RUnlock()
 	sfKey = string(genKey)
 
-	doFetch := func() (any, error) {
+	doFetch := func() (loadResult, error) {
 		nowCheck := c.now()
 		c.mu.RLock()
 		if cached, found := lookupRLocked(nowCheck); found {
@@ -662,7 +660,7 @@ func (c *ResponseCache) slowFetch(
 
 		fetched, err := fetcher(fetchCtx)
 		if err != nil {
-			return nil, err
+			return loadResult{}, err
 		}
 
 		loadedAt := c.now()
@@ -676,34 +674,15 @@ func (c *ResponseCache) slowFetch(
 		return loadResult{val: fetched, hit: false}, nil
 	}
 
-	if ctx.Done() == nil {
-		v, err, _ := c.sf.Do(sfKey, doFetch)
-		if err != nil {
-			return nil, false, err
-		}
-		lr := v.(loadResult)
-		if cloneResult {
-			return cloneValue(lr.val), lr.hit, nil
-		}
-		return lr.val, lr.hit, nil
+	lr, err := Share(ctx, &c.sf, sfKey, doFetch)
+	if err != nil {
+		return nil, false, err
 	}
-
-	ch := c.sf.DoChan(sfKey, doFetch)
-
-	select {
-	case <-ctx.Done():
-		return nil, false, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			return nil, false, res.Err
-		}
-		lr := res.Val.(loadResult)
-		if cloneResult {
-			// Independent copy per caller so coalesced waiters cannot mutate shared values.
-			return cloneValue(lr.val), lr.hit, nil
-		}
-		return lr.val, lr.hit, nil
+	if cloneResult {
+		// Independent copy per caller so coalesced waiters cannot mutate shared values.
+		return cloneValue(lr.val), lr.hit, nil
 	}
+	return lr.val, lr.hit, nil
 }
 
 func (c *ResponseCache) pushFrontLocked(e *cacheEntry) {
@@ -1027,5 +1006,31 @@ func cloneValue(v any) any {
 		return cp
 	default:
 		return val
+	}
+}
+
+// Share runs fetch once for all concurrent callers that use the same key.
+// The caller whose fetch runs may have less time than the others or be cancelled.
+// When that stops the fetch, the others try again under their own ctx.
+func Share[T any](ctx context.Context, sf *singleflight.Group, key string, fetch func() (T, error)) (T, error) {
+	var zero T
+	for {
+		ours := false
+		ch := sf.DoChan(key, func() (any, error) {
+			ours = true
+			return fetch()
+		})
+		select {
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		case res := <-ch:
+			if res.Err == nil {
+				return res.Val.(T), nil
+			}
+			stopped := errors.Is(res.Err, context.DeadlineExceeded) || errors.Is(res.Err, context.Canceled)
+			if ours || !stopped || ctx.Err() != nil {
+				return zero, res.Err
+			}
+		}
 	}
 }

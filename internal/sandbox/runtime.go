@@ -38,8 +38,6 @@ const (
 var (
 	// ErrExecutionTimeout is returned when a sandboxed JavaScript program exceeds its timeout.
 	ErrExecutionTimeout = errors.New("sandbox: execution timeout")
-
-	errCallTimeout = errors.New("no answer")
 	// ErrEmptyCode is returned when Execute is invoked with empty JavaScript source.
 	ErrEmptyCode = errors.New("sandbox: code must not be empty")
 )
@@ -820,11 +818,21 @@ func (rt *execRuntime) rpcContext(parent context.Context, c *upstreamCall) (cont
 	if rt.callTimeout <= 0 || !limit.Before(rt.deadline) {
 		return context.WithDeadline(parent, rt.deadline)
 	}
-	return context.WithDeadlineCause(parent, limit, fmt.Errorf(
-		"%w within %s (default_rpc_timeout); set timeout_ms above %d to wait longer",
-		errCallTimeout, rt.callTimeout, rt.gw.snap.Load().sandboxTimeout.Milliseconds(),
-	))
+	return context.WithDeadlineCause(parent, limit, &callTimeoutError{
+		limit:          rt.callTimeout,
+		sandboxTimeout: rt.gw.snap.Load().sandboxTimeout,
+	})
 }
+
+// callTimeoutError reports a call that reached default_rpc_timeout.
+type callTimeoutError struct{ limit, sandboxTimeout time.Duration }
+
+func (e *callTimeoutError) Error() string {
+	return fmt.Sprintf("no answer within %s (default_rpc_timeout); set timeout_ms above %d to wait longer",
+		e.limit, e.sandboxTimeout.Milliseconds())
+}
+
+func (e *callTimeoutError) Is(target error) bool { return target == context.DeadlineExceeded }
 
 // deadlineCause explains err when it only says that the deadline of ctx passed.
 func deadlineCause(ctx context.Context, err error) error {
@@ -1816,7 +1824,7 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 
 	// 1. Resolve tool read-only classification (lazily indexing server once via singleflight if unknown).
 	isReadOnly, indexErr := rt.resolveToolReadOnly(ctx, server, tool, srvEntry, tracked)
-	if errors.Is(indexErr, errCallTimeout) || errors.Is(indexErr, context.DeadlineExceeded) {
+	if errors.Is(indexErr, context.DeadlineExceeded) {
 		// Without this, read-only mode would report a server that hangs as a blocked write.
 		return nil, rt.gw.redactError(fmt.Errorf("%s: %w", name, indexErr))
 	}
@@ -1923,7 +1931,7 @@ func (rt *execRuntime) resolveToolReadOnly(ctx context.Context, server, tool str
 	}
 	// Lazily fetch tools/list once for this server via singleflight.
 	rpcCtx, cancel := rt.rpcContext(ctx, c)
-	indexErr = rt.gw.EnsureServerIndexed(rpcCtx, server)
+	indexErr = deadlineCause(rpcCtx, rt.gw.EnsureServerIndexed(rpcCtx, server))
 	cancel()
 	if entry, ok := rt.gw.index.GetTool(server, tool); ok {
 		return entry.ReadOnly, nil
