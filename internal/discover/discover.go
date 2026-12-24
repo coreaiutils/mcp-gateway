@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/coreaiutils/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/oauth"
 	"github.com/coreaiutils/mcp-gateway/internal/policy"
 )
 
@@ -616,7 +617,7 @@ func probeSingleServer(ctx context.Context, name string, srv manifest.UpstreamSe
 			out.Duration = time.Since(start)
 			return out
 		}
-		transport, err = buildProbeTransport(sctx, srv, secrets)
+		transport, err = buildProbeTransport(sctx, name, srv, secrets)
 	}
 	if err != nil {
 		out.Error = secrets.Redact(err.Error())
@@ -654,7 +655,7 @@ func probeSingleServer(ctx context.Context, name string, srv manifest.UpstreamSe
 	return out
 }
 
-func buildProbeTransport(ctx context.Context, srv manifest.UpstreamServer, secrets *policy.Expander) (mcp.Transport, error) {
+func buildProbeTransport(ctx context.Context, name string, srv manifest.UpstreamServer, secrets *policy.Expander) (mcp.Transport, error) {
 	endpoint, err := secrets.Expand(srv.URL)
 	if err != nil {
 		return nil, err
@@ -682,10 +683,14 @@ func buildProbeTransport(ctx context.Context, srv manifest.UpstreamServer, secre
 		if strings.TrimSpace(srv.URL) == "" {
 			return nil, errors.New("http server has empty url")
 		}
-		return &mcp.StreamableClientTransport{
+		transport := &mcp.StreamableClientTransport{
 			Endpoint:   endpoint,
 			HTTPClient: buildProbeHTTPClient(srv),
-		}, nil
+		}
+		if srv.Anonymous() {
+			transport.OAuthHandler = oauth.LoginHint{Server: name}
+		}
+		return transport, nil
 	case "sse":
 		if strings.TrimSpace(srv.URL) == "" {
 			return nil, errors.New("sse server has empty url")

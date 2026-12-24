@@ -8,11 +8,14 @@ import (
 	"os/exec"
 	"runtime"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/coreaiutils/mcp-gateway/internal/manifest"
 	"github.com/coreaiutils/mcp-gateway/internal/oauth"
 	"github.com/coreaiutils/mcp-gateway/internal/policy"
 	"github.com/coreaiutils/mcp-gateway/internal/upstream"
+	"golang.org/x/term"
 )
 
 // AuthCmd groups the commands that manage OAuth logins.
@@ -36,12 +39,33 @@ func (c *AuthLoginCmd) Run(app *AppContext) error {
 	if err != nil {
 		return err
 	}
-	tools, err := upstream.Login(app.Ctx, c.Server, *srv, policy.NewSecretResolver(), openBrowser)
+	var clientSecret string
+	if srv.Auth.ClientID != "" && srv.Auth.ClientSecret == "" {
+		if clientSecret, err = askClientSecret(); err != nil {
+			return err
+		}
+	}
+	res, err := upstream.Login(app.Ctx, c.Server, *srv, policy.NewSecretResolver(), clientSecret, openBrowser)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("logged in to %s, %d tools available\n", c.Server, tools)
+	fmt.Printf("logged in to %s, %d tools available\n", c.Server, res.Tools)
+	if !res.Expiry.IsZero() {
+		fmt.Printf("the server does not renew this login, so sign in again after %s\n", res.Expiry.Local().Format(time.DateTime))
+	}
 	return nil
+}
+
+// askClientSecret returns "" when there is no terminal to ask on, as for a public client.
+func askClientSecret() (string, error) {
+	stdin := int(os.Stdin.Fd())
+	if !term.IsTerminal(stdin) {
+		return "", nil
+	}
+	fmt.Fprint(os.Stderr, "Client secret of the app (hidden; press Enter if it has none): ")
+	secret, err := term.ReadPassword(stdin)
+	fmt.Fprintln(os.Stderr)
+	return strings.TrimSpace(string(secret)), err
 }
 
 // AuthStatusCmd lists stored logins.

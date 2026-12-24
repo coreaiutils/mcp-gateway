@@ -64,6 +64,8 @@ func TestExchange(t *testing.T) {
 		{name: "same refresh token", status: 200, body: `{"access_token":"a","refresh_token":"old-refresh"}`, wantToken: "a"},
 		{name: "no refresh token", status: 200, body: `{"access_token":"a"}`, wantToken: "a"},
 		{name: "revoked", status: 400, body: `{"error":"invalid_grant"}`, loginRequired: true},
+		{name: "revoked at GitHub", status: 200, body: `{"error":"bad_refresh_token"}`, loginRequired: true},
+		{name: "revoked at Slack", status: 200, body: `{"ok":false,"error":"invalid_refresh_token"}`, loginRequired: true},
 		{name: "unavailable", status: 503, body: `echo old-refresh`, wantError: "503"},
 		{name: "not JSON", status: 200, body: `echo old-refresh`, wantError: "invalid response"},
 	}
@@ -96,6 +98,24 @@ func TestExchange(t *testing.T) {
 	}
 }
 
+func TestExchangeWithoutRefreshToken(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		token         accessToken
+		loginRequired bool
+	}{
+		{"never expires", accessToken{Value: "a"}, false},
+		{"still valid", accessToken{Value: "a", Expiry: time.Now().Add(time.Hour)}, false},
+		{"expired", accessToken{Value: "a", Expiry: time.Now().Add(-time.Hour)}, true},
+		{"empty", accessToken{}, true},
+	} {
+		res := exchange(t.Context(), credential{ClientID: "id", TokenURL: "https://unused.invalid", Token: tt.token})
+		if res.LoginRequired != tt.loginRequired || !tt.loginRequired && res.Token != tt.token || res.Rotated != nil {
+			t.Errorf("%s: %+v", tt.name, res)
+		}
+	}
+}
+
 func TestExchangeDoesNotFollowRedirects(t *testing.T) {
 	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Error("the refresh token was sent to the redirect target")
@@ -123,7 +143,7 @@ func TestCallback(t *testing.T) {
 		return string(body)
 	}
 	for _, refused := range []bool{false, true} {
-		cb, err := listenForCallback()
+		cb, err := listenForCallback("")
 		if err != nil {
 			t.Fatal(err)
 		}

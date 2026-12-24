@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -26,28 +27,41 @@ type LoginOptions struct {
 	Endpoint string
 	// Client sends the MCP requests, with the headers that the manifest declares.
 	Client *http.Client
+	// ClientID identifies an app that the user created on the server. If it is empty, Login
+	// registers a new client.
+	ClientID     string
+	ClientSecret string
+	// RedirectURL is the callback registered for ClientID. The default is a free port.
+	RedirectURL string
 	// Scopes replaces the scopes that the server suggests.
 	Scopes []string
 	// OpenBrowser shows the authorization page to the user.
 	OpenBrowser func(url string) error
 }
 
+// LoginResult describes a new login.
+type LoginResult struct {
+	Tools int // Number of tools that the server offers.
+	// Expiry is set only when the server gave no way to renew the login.
+	Expiry time.Time
+}
+
 // Login runs the authorization code flow, checks that the server accepts the token, and stores
-// the login. It returns the number of tools that the server offers.
-func Login(ctx context.Context, opts LoginOptions) (tools int, err error) {
+// the login.
+func Login(ctx context.Context, opts LoginOptions) (res LoginResult, err error) {
 	if err := CheckURL(opts.Endpoint); err != nil {
-		return 0, err
+		return res, err
 	}
 	// A broken opq should be reported before the user approves anything.
 	if _, err := Stored(ctx, opts.Entry); err != nil {
-		return 0, err
+		return res, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, loginTimeout)
 	defer cancel()
 
-	cb, err := listenForCallback()
+	cb, err := listenForCallback(opts.RedirectURL)
 	if err != nil {
-		return 0, err
+		return res, err
 	}
 	defer cb.close()
 
@@ -55,15 +69,6 @@ func Login(ctx context.Context, opts LoginOptions) (tools int, err error) {
 	config := &auth.AuthorizationCodeHandlerConfig{
 		RedirectURL:         cb.url,
 		RequestRefreshToken: true,
-		DynamicClientRegistrationConfig: &auth.DynamicClientRegistrationConfig{
-			Metadata: &oauthex.ClientRegistrationMetadata{
-				ClientName:    "mcpgw",
-				ClientURI:     "https://github.com/coreaiutils/mcp-gateway",
-				RedirectURIs:  []string{cb.url},
-				GrantTypes:    []string{"authorization_code", "refresh_token"},
-				ResponseTypes: []string{"code"},
-			},
-		},
 		AuthorizationCodeFetcher: func(ctx context.Context, args *auth.AuthorizationArgs) (*auth.AuthorizationResult, error) {
 			// The address comes from the server, and the system opener accepts any scheme.
 			if err := CheckURL(args.URL); err != nil {
@@ -80,35 +85,52 @@ func Login(ctx context.Context, opts LoginOptions) (tools int, err error) {
 			cred.ClientID, cred.ClientSecret = cfg.ClientID, cfg.ClientSecret
 			cred.TokenURL, cred.AuthStyle = cfg.Endpoint.TokenURL, cfg.Endpoint.AuthStyle
 			cred.RefreshToken = tok.RefreshToken
+			if tok.RefreshToken == "" {
+				cred.Token = accessToken{Value: tok.AccessToken, Expiry: tok.Expiry}
+			}
 			return oauth2.StaticTokenSource(tok), nil
 		},
+	}
+	if opts.ClientID != "" {
+		config.PreregisteredClient = &oauthex.ClientCredentials{ClientID: opts.ClientID}
+		if opts.ClientSecret != "" {
+			config.PreregisteredClient.ClientSecretAuth = &oauthex.ClientSecretAuth{ClientSecret: opts.ClientSecret}
+		}
+	} else {
+		config.DynamicClientRegistrationConfig = &auth.DynamicClientRegistrationConfig{
+			Metadata: &oauthex.ClientRegistrationMetadata{
+				ClientName:    "mcpgw",
+				ClientURI:     "https://github.com/coreaiutils/mcp-gateway",
+				RedirectURIs:  []string{cb.url},
+				GrantTypes:    []string{"authorization_code", "refresh_token"},
+				ResponseTypes: []string{"code"},
+			},
+		}
 	}
 	if len(opts.Scopes) > 0 {
 		config.ScopeFilter = func([]string) []string { return opts.Scopes }
 	}
 	handler, err := auth.NewAuthorizationCodeHandler(config)
 	if err != nil {
-		return 0, err
+		return res, err
 	}
 
-	tools, err = countTools(ctx, opts, handler)
+	tools, err := countTools(ctx, opts, handler)
 	switch {
 	case err != nil:
-		return 0, err
+		return res, err
 	case cred.TokenURL == "":
-		return 0, errors.New("oauth: the server answered without asking for a login")
-	case cred.RefreshToken == "":
-		return 0, errors.New("oauth: the server did not issue a refresh token, which mcpgw needs to keep the login")
+		return res, errors.New("oauth: the server answered without asking for a login")
 	}
 	if err := CheckURL(cred.TokenURL); err != nil {
-		return 0, err
+		return res, err
 	}
 	unlock, err := lockEntry(ctx, opts.Entry)
 	if err != nil {
-		return 0, err
+		return res, err
 	}
 	defer unlock()
-	return tools, store(ctx, opts.Entry, cred)
+	return LoginResult{Tools: tools, Expiry: cred.Token.Expiry}, store(ctx, opts.Entry, cred)
 }
 
 func countTools(ctx context.Context, opts LoginOptions, handler auth.OAuthHandler) (int, error) {
@@ -145,14 +167,29 @@ type callbackRequest struct {
 	reply chan string
 }
 
-func listenForCallback() (*callback, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, err
+// listenForCallback listens on redirectURL, or on a free port if it is empty.
+func listenForCallback(redirectURL string) (*callback, error) {
+	addr, path := "127.0.0.1:0", callbackPath
+	if redirectURL != "" {
+		u, err := url.Parse(redirectURL)
+		if err != nil {
+			return nil, err
+		}
+		addr, path = u.Host, cmp.Or(u.Path, "/")
 	}
-	cb := &callback{url: "http://" + ln.Addr().String() + callbackPath, requests: make(chan callbackRequest)}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET "+callbackPath, func(w http.ResponseWriter, r *http.Request) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("oauth: listen for the browser: %w", err)
+	}
+	cb := &callback{
+		url:      cmp.Or(redirectURL, "http://"+ln.Addr().String()+callbackPath),
+		requests: make(chan callbackRequest),
+	}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != path {
+			http.NotFound(w, r)
+			return
+		}
 		req := callbackRequest{query: r.URL.Query(), reply: make(chan string, 1)}
 		select {
 		case cb.requests <- req:
@@ -161,7 +198,7 @@ func listenForCallback() (*callback, error) {
 		case <-r.Context().Done():
 		}
 	})
-	cb.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	cb.srv = &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = cb.srv.Serve(ln) }()
 	return cb, nil
 }

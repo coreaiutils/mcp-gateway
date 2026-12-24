@@ -123,6 +123,9 @@ func DialSession(
 					err = oauth.CheckURL(endpoint)
 					httpTransport.OAuthHandler = oauth.NewHandler(serverName, oauth.EntryName(serverName, endpoint), logger, secrets.Remember)
 				}
+				if cfg.Anonymous() {
+					httpTransport.OAuthHandler = oauth.LoginHint{Server: serverName}
+				}
 				transport = httpTransport
 			}
 		case "sse":

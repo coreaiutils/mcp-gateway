@@ -810,7 +810,15 @@ func TestAuthGrant(t *testing.T) {
 		{"http", "type: oauth2, grant: password", "unsupported auth.grant", false},
 		{"http", "type: bearer, grant: authorization_code, token_env: T", "requires auth.type oauth2", false},
 		{"sse", "type: oauth2, grant: authorization_code", "requires the http transport", false},
-		{"http", "type: oauth2, grant: authorization_code, client_id: a", "accepts only scopes", false},
+		{"http", "type: oauth2, grant: authorization_code, token_url: https://x/t", "does not accept", false},
+		{"http", "type: oauth2, grant: authorization_code, client_id: a, client_secret: '${S}'", "", true},
+		{"http", "type: oauth2, grant: authorization_code, client_secret: '${S}'", "requires auth.client_id", false},
+		{"http", "type: oauth2, grant: authorization_code, redirect_url: 'http://localhost:3118/callback'", "", true},
+		{"http", "type: oauth2, grant: authorization_code, redirect_url: 'http://127.0.0.1:3118'", "", true},
+		{"http", "type: oauth2, grant: authorization_code, redirect_url: 'http://localhost/callback'", "must look like", false},
+		{"http", "type: oauth2, grant: authorization_code, redirect_url: 'http://0.0.0.0:3118/callback'", "must look like", false},
+		{"http", "type: oauth2, grant: authorization_code, redirect_url: 'https://evil.example:3118/callback'", "must look like", false},
+		{"http", "type: oauth2, client_id: a, token_url: https://x/t, redirect_url: 'http://localhost:3118/'", "requires auth.grant", false},
 	}
 	for _, tt := range tests {
 		m, err := Parse(fmt.Appendf(nil, yamlFmt, tt.transport, tt.auth))

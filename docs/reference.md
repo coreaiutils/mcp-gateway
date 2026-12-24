@@ -184,7 +184,7 @@ upstream_servers:
       type: bearer              # bearer uses token / token_env (or legacy bearer_token_env)
       token: "${REMOTE_API_TOKEN}"
       # For oauth2 client credentials: client_id, client_secret, token_url, scopes
-      # For a login in the browser: type: oauth2, grant: authorization_code (optional scopes)
+      # For a login in the browser: type: oauth2, grant: authorization_code (optional client_id, client_secret, redirect_url, scopes)
 
 policy:
   read_only: false              # global read-only toggle (also --read-only)
@@ -228,13 +228,37 @@ Then sign in once. The login needs [opq](https://github.com/coreaiutils/opq) in 
 mcpgw auth login linear
 ```
 
-- **What is stored:** the refresh token and the client registration, in one opq entry whose name starts with `mcpgw_oauth_linear_`. The gateway writes to that entry again when the server replaces the refresh token. Nothing goes into the manifest.
+- **What is stored:** the refresh token (or the access token, if the server issues no refresh token) and the client registration, in one opq entry whose name starts with `mcpgw_oauth_linear_`. The gateway writes to that entry again when the server replaces the refresh token. Nothing goes into the manifest.
 - **What the gateway holds:** only access tokens, in memory. A helper process started by `opq exec` uses the refresh token.
+- **Finding servers that need a login:** `mcpgw init` and `mcpgw doctor --live` show the `auth` block to add when a server without credentials asks for one. `mcpgw doctor` lists the servers with no stored login.
 - **When a login is needed:** the call fails with the command to run. The gateway never opens the browser, and a running daemon uses a new login on the next call.
 - **Changing the URL:** the login belongs to the server name and URL. After changing either, sign in again.
 - **Signing out:** `mcpgw auth logout linear` removes the opq entry. An open session keeps its access token until the token expires or the session is idle for `idle_timeout`. To revoke the access on the server, use the account settings there.
 
-Limits: the server must support the `http` transport, dynamic client registration, and refresh tokens. Servers that require an app created by hand, such as GitHub and Slack, are not supported yet.
+#### Servers that require your own app
+
+GitHub, Slack, and other servers without dynamic client registration need an app that you create there. Name it in the manifest:
+
+```yaml
+upstream_servers:
+  github:
+    transport: http
+    url: https://api.githubcopilot.com/mcp/
+    auth:
+      type: oauth2
+      grant: authorization_code
+      client_id: Iv1.example
+      redirect_url: http://127.0.0.1:3118/callback
+      scopes: ["read:user", "repo"]
+```
+
+- **`client_id`:** the ID of the app. `mcpgw auth login` asks for the client secret on the terminal, without showing it, and stores it with the login. To sign in without that question, set `client_secret: "${VAR}"`; only the login reads it, not the gateway.
+- **`redirect_url`:** the callback registered in the app, on `127.0.0.1`, `localhost`, or `[::1]`, with a fixed port. Without it, mcpgw uses `http://127.0.0.1:<free port>/callback`, which works only if the server accepts any port.
+- **`scopes`:** the permissions to request. Without it, mcpgw requests every scope that the server suggests, which can include write access.
+
+After changing any of these fields, sign in again.
+
+Limits: the server must support the `http` transport. If it issues no refresh token, the login lasts as long as its access token, and `mcpgw auth login` prints that date when there is one.
 
 ## Tradeoffs and Non-Goals
 
