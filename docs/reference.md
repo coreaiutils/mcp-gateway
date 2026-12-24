@@ -91,7 +91,7 @@ By default, manifest-backed subcommands read and write `~/.mcp_gateway/gateway_m
 ### Subcommand Behavior Notes
 
 - **`init` and environment placeholders:** `--no-probe` skips connecting to upstreams during `init`. Manifest schema `v1.0` never stores a static tool list; upstream tools are always discovered lazily at runtime on the first `search_tools` or `execute` call. `mcpgw init` replaces every non-empty literal `env` value with `${KEY}` and secret-like HTTP headers with `${SERVER_HEADER}` or `Bearer ${SERVER_TOKEN}`. In `args`, it replaces values of secret-named flags (`--api-key`, `--token=...`), `KEY=value` assignments (as `KEY=${SERVER_KEY}`), `Header: value` pairs, and known token formats. In URLs, it replaces userinfo passwords and secret-named query parameters. Positional or URL path secrets in an unknown format are not detected, so review the generated manifest. Export URL values exactly as they appeared in the URL, including percent-encoding. Because `mcpgw connect` auto-spawns the background daemon inheriting the launching client's environment, export required variables in the shell or GUI environment that launches your MCP client (or inject them with `opq exec -e VAR=<key> -- mcpgw serve --transport uds`, or start `mcpgw serve --transport uds` manually from a shell where those variables are exported).
-- **`doctor --self-test`:** Runs 5 in-memory JSON-RPC checks against the built-in mock manifest (`initialize`, `tools/list`, `search_tools`, `execute` parallel + cache hit, and `execute` mutation + per-server invalidation). Add `--live` to ping the live upstreams in your manifest. Unset `${VAR}` placeholders emit `[WARN]` without failing `doctor`'s exit code.
+- **`doctor --self-test`:** Runs 5 in-memory JSON-RPC checks against the built-in mock manifest (`initialize`, `tools/list`, `search_tools`, `execute` parallel + cache hit, and `execute` mutation + per-server invalidation). Add `--live` to ping the live upstreams in your manifest. Unset `${VAR}` placeholders and `inherit_env` names emit `[WARN]` without failing `doctor`'s exit code. `doctor` also lists the names, never the values, of variables in its own environment that at least one `stdio` server does not receive.
 - **`install` defaults and rollback:** `mcpgw install` defaults to `--client claude,codex,cursor`, `--mode alongside`, `--shared-daemon` (pass `--no-shared-daemon` for standalone `stdio` per client), and `--server-name personal-hybrid-gateway`. To roll back a config change, restore the timestamped backup printed by `install`:
 
 ```bash
@@ -163,6 +163,7 @@ upstream_servers:
     args: ["blender-mcp"]
     env:
       BLENDER_HOST: "${BLENDER_HOST}"
+    inherit_env: ["DISPLAY"]    # extra gateway variables the process receives; ["*"] passes all
     idle_timeout: 5m0s          # idle reaper scans every 30s (stdio, http, sse)
     startup_timeout: 15s
     max_restarts: 3             # set 0 to disable crash restarts
@@ -195,6 +196,12 @@ policy:
   3. Read-only tools are allowed.
   4. Mutating tools are blocked unless `dry_run: true` when global `read_only` (`--read-only`, `daemon.ro.sock`, or `policy.read_only: true`) or `dry_run_only` applies.
 - **Strict YAML key validation:** Unknown keys at the top level or under `gateway:`, `policy:`, `upstream_servers.<name>:`, and `auth:` fail manifest loading closed so typos cannot silently disable policy rules. Whitelisted v3.5 legacy keys (such as `virtual_tables`, `precompiled_views`, `dag_actions`, and `vfs_mount_dir`) remain ignored for backward compatibility.
+- **Child environment (`inherit_env`):** A `stdio` server does not receive the gateway's full environment, so it cannot read credentials meant for other servers. It receives:
+  1. A base list: `HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `TMPDIR`, `TZ`, `USER`, `LANG`, `LC_*`, the proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, in upper or lower case), and the certificate variables (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `NODE_USE_SYSTEM_CA`).
+  2. The gateway variables named in `inherit_env`. `["*"]` passes all of them.
+  3. The server's `env` block, which wins over the other two.
+
+  Name every variable that selects an account or a restricted configuration, such as `AWS_PROFILE`, `AWS_CONFIG_FILE`, or `KUBECONFIG`. Without it, the server can fall back to a default with broader access. `${VAR}` references in `env` and `args` read the gateway's environment and need no `inherit_env` entry. `mcpgw init` copies `env_vars` from Codex servers into `inherit_env`.
 - **Secret placeholders:** `env`, `headers`, `auth`, `url`, and `args` (including extra `command` items) support `${ENV_VAR}` (fails fast if unset) and `secret://opq/<key>`. Placeholders in `args` also see variables declared in the same server's `env` block. In `args` and `url`, write `$${NAME}` to pass a literal `${NAME}`, for example to a shell script that sets its own variable. A `secret://` reference must be the whole value, so `--token=secret://...` is not resolved. Under `auth`, only `token` and `client_secret` accept references. Values resolved in `args` and `url` are redacted from errors, upstream stderr, and logs. Resolved arguments are visible to local process listings, so prefer `env` when the server supports it. `secret://opq/<key>` runs `opq get <key>` with a 10 s timeout. According to its help text, opq 2.x requires an interactive terminal for that call. In that case, start the daemon with `opq exec -e VAR=<key> -- mcpgw serve --transport uds` and reference `${VAR}`. Runtime resolution also has an internal `exec:<cmd>` provider that is disabled by default and has no CLI/manifest opt-in flag. During `init`/`sync` live probing, unset `${ENV_VAR}` expands to `""` and `secret://opq/` is not resolved.
 
 ---

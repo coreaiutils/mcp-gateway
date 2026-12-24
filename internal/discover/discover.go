@@ -298,6 +298,7 @@ type rawCodexServer struct {
 	Command           string            `toml:"command"`
 	Args              []string          `toml:"args"`
 	Env               map[string]string `toml:"env"`
+	EnvVars           []any             `toml:"env_vars"` // "NAME" or { name = "NAME", source = "local" }
 	URL               string            `toml:"url"`
 	HTTPHeaders       map[string]string `toml:"http_headers"`
 	Headers           map[string]string `toml:"headers"`
@@ -360,6 +361,7 @@ func discoverCodexTOML(path string, res *DiscoveryResult) error {
 			headers,
 			cfg.BearerTokenEnvVar,
 		)
+		srv.InheritEnv = codexInheritedEnv(cfg.EnvVars)
 		if srv.Command == nil && srv.URL == "" {
 			continue
 		}
@@ -374,6 +376,22 @@ func discoverCodexTOML(path string, res *DiscoveryResult) error {
 		}
 	}
 	return nil
+}
+
+// codexInheritedEnv lists the variables that Codex forwards from its own environment.
+// Codex reads source = "remote" entries on another machine, so they do not apply here.
+func codexInheritedEnv(entries []any) []string {
+	var names []string
+	for _, entry := range entries {
+		name, _ := entry.(string)
+		if table, ok := entry.(map[string]any); ok && table["source"] != "remote" {
+			name, _ = table["name"].(string)
+		}
+		if manifest.IsValidIdentifier(name) {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func normalizeServer(
@@ -655,7 +673,7 @@ func buildProbeTransport(ctx context.Context, srv manifest.UpstreamServer, secre
 		}
 		cmd := exec.CommandContext(ctx, bin, args...)
 		cmd.Stderr = io.Discard
-		cmd.Env = resolveEnvForProbe(os.Environ(), srv.Env)
+		cmd.Env = resolveEnvForProbe(policy.ChildEnv(os.Environ(), srv.InheritEnv), srv.Env)
 		return &mcp.CommandTransport{
 			Command:           cmd,
 			TerminateDuration: 2 * time.Second,
@@ -929,6 +947,7 @@ func cloneUpstreamServer(src manifest.UpstreamServer) manifest.UpstreamServer {
 			dst.Env[k] = v
 		}
 	}
+	dst.InheritEnv = slices.Clone(src.InheritEnv)
 	if src.Headers != nil {
 		dst.Headers = make(map[string]string, len(src.Headers))
 		for k, v := range src.Headers {

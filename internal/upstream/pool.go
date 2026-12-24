@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1013,6 +1014,7 @@ func cloneUpstreamConfig(src manifest.UpstreamServer) manifest.UpstreamServer {
 			cp.Env[k] = v
 		}
 	}
+	cp.InheritEnv = slices.Clone(src.InheritEnv)
 	if src.Headers != nil {
 		cp.Headers = make(map[string]string, len(src.Headers))
 		for k, v := range src.Headers {
@@ -1050,6 +1052,7 @@ func sameConnectionConfig(a, b manifest.UpstreamServer) bool {
 		reflect.DeepEqual(a.Command, b.Command) &&
 		reflect.DeepEqual(a.Args, b.Args) &&
 		reflect.DeepEqual(a.Env, b.Env) &&
+		slices.Equal(a.InheritEnv, b.InheritEnv) &&
 		reflect.DeepEqual(a.Headers, b.Headers) &&
 		reflect.DeepEqual(a.Auth, b.Auth)
 }

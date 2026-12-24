@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -49,6 +50,7 @@ type doctorReport struct {
 	ClassicTokens  int                    `json:"classic_schema_tokens,omitempty"`
 	GatewayTokens  int                    `json:"gateway_schema_tokens,omitempty"`
 	MissingEnvVars []string               `json:"missing_env_vars,omitempty"`
+	WithheldEnv    []string               `json:"withheld_env_vars,omitempty"`
 	SelfTest       *server.SelfTestReport `json:"self_test,omitempty"`
 	LiveChecks     []doctorLiveCheck      `json:"live_checks,omitempty"`
 }
@@ -72,6 +74,7 @@ func (c *DoctorCmd) Run(app *AppContext) error {
 			report.ManifestPath = path
 			report.Servers = len(m.UpstreamServers)
 			report.MissingEnvVars = findMissingEnvVars(m)
+			report.WithheldEnv = findWithheldEnvVars(m, os.Environ())
 
 			gw, gwErr := sandbox.NewGateway(app.Ctx, m, sandbox.WithLogger(app.Logger))
 			if gwErr != nil {
@@ -188,6 +191,9 @@ func printDoctorReport(r doctorReport, _ *manifest.Manifest) {
 		if len(r.MissingEnvVars) > 0 {
 			fmt.Printf("[WARN] Unset env placeholders: %s\n", strings.Join(r.MissingEnvVars, ", "))
 		}
+		if len(r.WithheldEnv) > 0 {
+			fmt.Printf("[INFO] Variables kept from at least one stdio server (add to its inherit_env if it needs them): %s\n", strings.Join(r.WithheldEnv, ", "))
+		}
 	}
 
 	if r.SelfTest != nil {
@@ -224,6 +230,26 @@ func printDoctorReport(r doctorReport, _ *manifest.Manifest) {
 	}
 }
 
+// findWithheldEnvVars names the variables in environ that some live stdio server does not
+// receive. It returns names only, because the values can be secrets.
+func findWithheldEnvVars(m *manifest.Manifest, environ []string) []string {
+	var withheld []string
+	for _, entry := range environ {
+		name, _, _ := strings.Cut(entry, "=")
+		for _, srv := range m.UpstreamServers {
+			if srv == nil || srv.Transport != "stdio" || strings.EqualFold(srv.Mode, "mock") {
+				continue
+			}
+			if _, declared := srv.Env[name]; !declared && !policy.ChildReceives(name, srv.InheritEnv) {
+				withheld = append(withheld, name)
+				break
+			}
+		}
+	}
+	slices.Sort(withheld)
+	return withheld
+}
+
 func findMissingEnvVars(m *manifest.Manifest) []string {
 	if m == nil {
 		return nil
@@ -258,6 +284,11 @@ func findMissingEnvVars(m *manifest.Manifest) []string {
 		}
 		for _, v := range srv.Env {
 			checkRaw(v)
+		}
+		for _, name := range srv.InheritEnv {
+			if name != policy.InheritAll {
+				checkRaw("${" + name + "}")
+			}
 		}
 		for _, v := range srv.Headers {
 			checkRaw(v)

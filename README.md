@@ -63,7 +63,7 @@ fresh total and per-server counts. Each server shares one timeout across ping
 and tool listing. A failed check returns a nonzero exit status. A count of
 zero means discovery completed with an empty catalog.
 
-`mcpgw init` replaces literal secrets it recognizes in `env`, headers, arguments, and URLs with `${VAR}` placeholders, and prints the variables to export. Review the manifest for secrets under unusual names. Make sure those variables are exported in the environment that launches your client. See the [Reference Manual](./docs/reference.md) for all CLI commands, manifest options, and policy rules.
+`mcpgw init` replaces literal secrets it recognizes in `env`, headers, arguments, and URLs with `${VAR}` placeholders, and prints the variables to export. Review the manifest for secrets under unusual names. Make sure those variables are exported in the environment that launches your client. A `stdio` server receives only basic variables such as `PATH` and `HOME`, its own `env` block, and the names in its `inherit_env` list; `mcpgw doctor` shows what is kept from it. See the [Reference Manual](./docs/reference.md) for all CLI commands, manifest options, and policy rules.
 
 ## What the Agent Actually Sees
 

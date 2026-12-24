@@ -229,6 +229,7 @@ type UpstreamServer struct {
 	Args           []string          `yaml:"args,omitempty"`             // Extra argv
 	URL            string            `yaml:"url,omitempty"`              // Endpoint for http/sse
 	Env            map[string]string `yaml:"env,omitempty"`              // Raw ${VAR} / secret:// placeholders
+	InheritEnv     []string          `yaml:"inherit_env,omitempty"`      // Extra gateway variables a stdio child receives ("*" = all)
 	Headers        map[string]string `yaml:"headers,omitempty"`          // Raw HTTP headers
 	BearerTokenEnv string            `yaml:"bearer_token_env,omitempty"` // v3.5 compat
 	Auth           *AuthConfig       `yaml:"auth,omitempty"`             // HTTP/SSE auth block

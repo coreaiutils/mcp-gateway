@@ -113,3 +113,37 @@ func TestFindMissingEnvVarsChecksArgsAndURL(t *testing.T) {
 		t.Errorf("findMissingEnvVars = %q, want %q", got, want)
 	}
 }
+
+func TestFindMissingEnvVarsChecksInheritEnv(t *testing.T) {
+	m := &manifest.Manifest{UpstreamServers: map[string]*manifest.UpstreamServer{
+		"child": {Command: manifest.CommandList{"demo"}, InheritEnv: []string{"MCPGW_TEST_UNSET_INHERITED"}},
+		"all":   {Command: manifest.CommandList{"demo"}, InheritEnv: []string{"*"}},
+	}}
+	if got, want := findMissingEnvVars(m), []string{"MCPGW_TEST_UNSET_INHERITED"}; !slices.Equal(got, want) {
+		t.Errorf("findMissingEnvVars = %q, want %q", got, want)
+	}
+}
+
+func TestFindWithheldEnvVars(t *testing.T) {
+	environ := []string{"PATH=/bin", "TOKEN=secret-value", "AWS_PROFILE=ro", "DECLARED=x"}
+	stdio := func(inherit ...string) *manifest.UpstreamServer {
+		return &manifest.UpstreamServer{Transport: "stdio", Mode: "live", InheritEnv: inherit, Env: map[string]string{"DECLARED": "y"}}
+	}
+	tests := []struct {
+		name    string
+		servers map[string]*manifest.UpstreamServer
+		want    []string
+	}{
+		{"one server lacks a variable", map[string]*manifest.UpstreamServer{"a": stdio("AWS_PROFILE"), "b": stdio("AWS_PROFILE", "TOKEN"), "c": stdio()}, []string{"AWS_PROFILE", "TOKEN"}},
+		{"every server receives it", map[string]*manifest.UpstreamServer{"a": stdio("AWS_PROFILE"), "b": stdio("*")}, []string{"TOKEN"}},
+		{"no child process", map[string]*manifest.UpstreamServer{"web": {Transport: "http", Mode: "live"}, "mock": {Transport: "stdio", Mode: "mock"}}, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := findWithheldEnvVars(&manifest.Manifest{UpstreamServers: tc.servers}, environ)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("findWithheldEnvVars = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

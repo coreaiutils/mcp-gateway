@@ -421,7 +421,7 @@ func buildStdioTransport(
 		return nil, nil, nil, nil, fmt.Errorf("upstream %q: stdio transport requires command", serverName)
 	}
 
-	env, err := resolver.ResolveEnv(ctx, os.Environ(), cfg.Env)
+	env, err := resolver.ResolveEnv(ctx, policy.ChildEnv(os.Environ(), cfg.InheritEnv), cfg.Env)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("upstream %q: resolve env: %w", serverName, err)
 	}
@@ -468,7 +468,7 @@ func buildStdioTransport(
 }
 
 // newArgsExpander resolves ${VAR} against the child's own environment, so arguments can use
-// variables that exist only in the server's env block.
+// variables that exist only in the server's env block, and then against the gateway's.
 func newArgsExpander(ctx context.Context, resolver SecretResolver, declared map[string]string, env []string) *policy.Expander {
 	vars := make(map[string]string, len(env))
 	for _, entry := range env {
@@ -495,6 +495,9 @@ func newArgsExpander(ctx context.Context, resolver SecretResolver, declared map[
 			}
 		}
 		val, ok := vars[name]
+		if !ok {
+			val, ok = os.LookupEnv(name)
+		}
 		if !ok {
 			return "", fmt.Errorf("environment variable not set: %s (write $%s to pass it literally)", ref, ref)
 		}

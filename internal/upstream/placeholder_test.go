@@ -64,7 +64,7 @@ func TestStderrHidesResolvedArgs(t *testing.T) {
 		"child": {
 			Transport: "stdio",
 			Mode:      "live",
-			Command:   manifest.CommandList{"/bin/sh", "-c", `echo "rejected: $1" >&2; echo "nested: $DEMO_NESTED" >&2`, "sh"},
+			Command:   manifest.CommandList{"/bin/sh", "-c", `echo "rejected: $1" >&2; echo "nested: ${2#user:}" >&2`, "sh"},
 			Args:      []string{"${DEMO_KEY}", "${COMPOSITE}"},
 			Env:       map[string]string{"COMPOSITE": "user:${DEMO_NESTED}"},
 		},

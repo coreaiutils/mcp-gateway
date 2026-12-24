@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1233,6 +1234,7 @@ func cloneManifest(src *manifest.Manifest) *manifest.Manifest {
 					srvCopy.Env[ek] = ev
 				}
 			}
+			srvCopy.InheritEnv = slices.Clone(v.InheritEnv)
 			if len(v.Headers) > 0 {
 				srvCopy.Headers = make(map[string]string, len(v.Headers))
 				for hk, hv := range v.Headers {
