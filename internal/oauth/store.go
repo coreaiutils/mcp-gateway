@@ -36,14 +36,16 @@ const (
 // ErrLoginRequired means that no usable login is stored for the server.
 var ErrLoginRequired = errors.New("oauth: login required")
 
-// credential is the value stored in opq: what a refresh needs, and nothing else.
+// credential is the value stored in opq: what a refresh needs, or else the access token.
 type credential struct {
 	ClientID     string           `json:"client_id"`
 	ClientSecret string           `json:"client_secret,omitempty"`
 	TokenURL     string           `json:"token_url"`
 	AuthStyle    oauth2.AuthStyle `json:"auth_style,omitzero"`
 	Resource     string           `json:"resource,omitempty"`
-	RefreshToken string           `json:"refresh_token"`
+	RefreshToken string           `json:"refresh_token,omitempty"`
+	// Token is set only when the server issued no refresh token.
+	Token accessToken `json:"token,omitzero"`
 }
 
 // EntryName returns the opq entry that holds the login of a server. The endpoint is part of

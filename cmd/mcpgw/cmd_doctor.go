@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"regexp"
 	"slices"
@@ -14,9 +15,11 @@ import (
 
 	"github.com/coreaiutils/mcp-gateway/internal/daemon"
 	"github.com/coreaiutils/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/oauth"
 	"github.com/coreaiutils/mcp-gateway/internal/policy"
 	"github.com/coreaiutils/mcp-gateway/internal/sandbox"
 	"github.com/coreaiutils/mcp-gateway/internal/server"
+	"github.com/coreaiutils/mcp-gateway/internal/upstream"
 )
 
 var envPlaceholderRE = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -51,6 +54,8 @@ type doctorReport struct {
 	GatewayTokens  int                    `json:"gateway_schema_tokens,omitempty"`
 	MissingEnvVars []string               `json:"missing_env_vars,omitempty"`
 	WithheldEnv    []string               `json:"withheld_env_vars,omitempty"`
+	MissingLogins  []string               `json:"missing_logins,omitempty"`
+	LoginError     string                 `json:"login_error,omitempty"`
 	SelfTest       *server.SelfTestReport `json:"self_test,omitempty"`
 	LiveChecks     []doctorLiveCheck      `json:"live_checks,omitempty"`
 }
@@ -75,6 +80,9 @@ func (c *DoctorCmd) Run(app *AppContext) error {
 			report.Servers = len(m.UpstreamServers)
 			report.MissingEnvVars = findMissingEnvVars(m)
 			report.WithheldEnv = findWithheldEnvVars(m, os.Environ())
+			if report.MissingLogins, err = findMissingLogins(app.Ctx, m); err != nil {
+				report.LoginError = err.Error()
+			}
 
 			gw, gwErr := sandbox.NewGateway(app.Ctx, m, sandbox.WithLogger(app.Logger))
 			if gwErr != nil {
@@ -191,6 +199,12 @@ func printDoctorReport(r doctorReport, _ *manifest.Manifest) {
 		if len(r.MissingEnvVars) > 0 {
 			fmt.Printf("[WARN] Unset env placeholders: %s\n", strings.Join(r.MissingEnvVars, ", "))
 		}
+		for _, name := range r.MissingLogins {
+			fmt.Printf("[WARN] No login stored for %s: run `mcpgw auth login %s`\n", name, name)
+		}
+		if r.LoginError != "" {
+			fmt.Printf("[WARN] Cannot check stored logins: %s\n", r.LoginError)
+		}
 		if len(r.WithheldEnv) > 0 {
 			fmt.Printf("[INFO] Variables kept from at least one stdio server (add to its inherit_env if it needs them): %s\n", strings.Join(r.WithheldEnv, ", "))
 		}
@@ -250,6 +264,29 @@ func findWithheldEnvVars(m *manifest.Manifest, environ []string) []string {
 	return withheld
 }
 
+// findMissingLogins names the servers that need "mcpgw auth login".
+func findMissingLogins(ctx context.Context, m *manifest.Manifest) ([]string, error) {
+	var missing []string
+	for _, name := range slices.Sorted(maps.Keys(m.UpstreamServers)) {
+		srv := m.UpstreamServers[name]
+		if !srv.UsesLogin() || strings.EqualFold(srv.Mode, "mock") {
+			continue
+		}
+		entry, err := upstream.LoginEntry(ctx, name, *srv, policy.NewSecretResolver())
+		if err != nil {
+			return missing, fmt.Errorf("%s: %w", name, err)
+		}
+		stored, err := oauth.Stored(ctx, entry)
+		if err != nil {
+			return missing, err
+		}
+		if !stored {
+			missing = append(missing, name)
+		}
+	}
+	return missing, nil
+}
+
 func findMissingEnvVars(m *manifest.Manifest) []string {
 	if m == nil {
 		return nil
@@ -300,7 +337,9 @@ func findMissingEnvVars(m *manifest.Manifest) []string {
 		}
 		if auth := srv.EffectiveAuth(); auth != nil {
 			checkRaw(auth.Token)
-			checkRaw(auth.ClientSecret)
+			if !srv.UsesLogin() { // Otherwise only "mcpgw auth login" reads it.
+				checkRaw(auth.ClientSecret)
+			}
 			if auth.TokenEnv != "" {
 				if _, ok := os.LookupEnv(auth.TokenEnv); !ok {
 					missingSet[auth.TokenEnv] = struct{}{}

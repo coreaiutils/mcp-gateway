@@ -215,7 +215,7 @@ func RunExchange(sock string) error {
 	defer conn.Close()
 
 	var cred credential
-	if err := json.Unmarshal([]byte(raw), &cred); err != nil || cred.RefreshToken == "" {
+	if err := json.Unmarshal([]byte(raw), &cred); err != nil {
 		return json.MarshalWrite(conn, refreshResult{LoginRequired: true})
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), exchangeTimeout)
@@ -224,6 +224,12 @@ func RunExchange(sock string) error {
 }
 
 func exchange(ctx context.Context, cred credential) refreshResult {
+	if cred.RefreshToken == "" {
+		if cred.Token.Value == "" || !cred.Token.Expiry.IsZero() && time.Now().After(cred.Token.Expiry) {
+			return refreshResult{LoginRequired: true}
+		}
+		return refreshResult{Token: cred.Token}
+	}
 	if err := CheckURL(cred.TokenURL); err != nil {
 		return refreshResult{Error: err.Error()}
 	}
@@ -265,7 +271,9 @@ func tokenFailure(err error) refreshResult {
 		return refreshResult{Error: "oauth: the token endpoint sent an invalid response"}
 	}
 	switch rerr.ErrorCode {
-	case "invalid_grant", "invalid_client", "unauthorized_client":
+	case "invalid_grant", "invalid_client", "unauthorized_client",
+		"bad_refresh_token", "incorrect_client_credentials", // GitHub
+		"invalid_refresh_token", "token_revoked", "invalid_client_id", "bad_client_secret": // Slack
 		return refreshResult{LoginRequired: true}
 	}
 	return refreshResult{Error: fmt.Sprintf("oauth: token endpoint answered %s %s", rerr.Response.Status, rerr.ErrorCode)}

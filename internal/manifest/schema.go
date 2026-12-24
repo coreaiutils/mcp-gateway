@@ -226,6 +226,7 @@ type AuthConfig struct {
 	ClientID     string   `yaml:"client_id,omitempty"`     // OAuth 2.1 client ID
 	ClientSecret string   `yaml:"client_secret,omitempty"` // OAuth 2.1 client secret placeholder
 	TokenURL     string   `yaml:"token_url,omitempty"`     // OAuth 2.1 token endpoint
+	RedirectURL  string   `yaml:"redirect_url,omitempty"`  // Loopback callback registered for client_id; default: any free port
 	Scopes       []string `yaml:"scopes,omitempty"`        // OAuth 2.1 scopes
 }
 
@@ -320,6 +321,19 @@ func (u *UpstreamServer) EffectiveAuth() *AuthConfig {
 // UsesLogin reports whether the server needs "mcpgw auth login".
 func (u *UpstreamServer) UsesLogin() bool {
 	return u.Auth != nil && u.Auth.Type == "oauth2" && u.Auth.Grant == GrantAuthorizationCode
+}
+
+// Anonymous reports whether the manifest declares no credential for a remote server.
+func (u *UpstreamServer) Anonymous() bool {
+	if auth := u.EffectiveAuth(); auth != nil && auth.Type != "" && auth.Type != "none" {
+		return false
+	}
+	for name := range u.Headers {
+		if strings.EqualFold(name, "Authorization") {
+			return false
+		}
+	}
+	return true
 }
 
 // EffectiveCacheTTL resolves the cache TTL for this server, falling back to defaultTTL

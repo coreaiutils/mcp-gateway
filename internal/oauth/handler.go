@@ -68,7 +68,14 @@ func (h *Handler) Authorize(ctx context.Context, req *http.Request, resp *http.R
 	if req.Header.Get("Authorization") != "Bearer "+h.token.Value {
 		return nil // Another request has renewed it.
 	}
-	return h.renew(ctx)
+	rejected := h.token.Value
+	if err := h.renew(ctx); err != nil {
+		return err
+	}
+	if h.token.Value == rejected {
+		return h.loginError("the server rejected the stored login")
+	}
+	return nil
 }
 
 func (h *Handler) renew(ctx context.Context) error {
@@ -95,4 +102,24 @@ func (h *Handler) renew(ctx context.Context) error {
 
 func (h *Handler) loginError(reason string) error {
 	return fmt.Errorf("%w: %s; run `mcpgw auth login %s`", ErrLoginRequired, reason, h.server)
+}
+
+// LoginHint explains the 401 of a server that the manifest declares without credentials. It
+// implements auth.OAuthHandler from the MCP SDK.
+type LoginHint struct {
+	Server string
+}
+
+// TokenSource returns no token.
+func (LoginHint) TokenSource(context.Context) (oauth2.TokenSource, error) { return nil, nil }
+
+// Authorize fails with the manifest change that the server needs, if it supports a login.
+func (l LoginHint) Authorize(_ context.Context, _ *http.Request, resp *http.Response) error {
+	_ = resp.Body.Close()
+	challenge := strings.Join(resp.Header.Values("WWW-Authenticate"), ", ")
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(challenge, "resource_metadata") {
+		return nil // The SDK repeats the request and reports the answer.
+	}
+	return fmt.Errorf("%w: the server uses OAuth; add `auth: {type: oauth2, grant: authorization_code}` to %s in the manifest, then run `mcpgw auth login %s`",
+		ErrLoginRequired, l.Server, l.Server)
 }

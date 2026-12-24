@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -97,6 +98,7 @@ var (
 		"client_id":     {},
 		"client_secret": {},
 		"token_url":     {},
+		"redirect_url":  {},
 		"scopes":        {},
 	}
 )
@@ -334,13 +336,28 @@ func validateGrant(srv *UpstreamServer) error {
 		return errors.New("auth.grant requires auth.type oauth2")
 	}
 	if auth.Grant != GrantAuthorizationCode {
+		if auth.RedirectURL != "" {
+			return fmt.Errorf("auth.redirect_url requires auth.grant %s", GrantAuthorizationCode)
+		}
 		return nil
 	}
 	if srv.Transport != "http" {
 		return fmt.Errorf("auth.grant %s requires the http transport", GrantAuthorizationCode)
 	}
-	if auth.ClientID != "" || auth.ClientSecret != "" || auth.TokenURL != "" || auth.Token != "" || auth.TokenEnv != "" || srv.BearerTokenEnv != "" {
-		return fmt.Errorf("auth.grant %s accepts only scopes, because the login supplies the credentials", GrantAuthorizationCode)
+	if auth.TokenURL != "" || auth.Token != "" || auth.TokenEnv != "" || srv.BearerTokenEnv != "" {
+		return fmt.Errorf("auth.grant %s does not accept token, token_env, token_url, or bearer_token_env, because the login supplies them", GrantAuthorizationCode)
+	}
+	if auth.ClientSecret != "" && auth.ClientID == "" {
+		return errors.New("auth.client_secret requires auth.client_id")
+	}
+	if auth.RedirectURL == "" {
+		return nil
+	}
+	// The browser sends the authorization code here, so it must stay on this machine.
+	u, err := url.Parse(auth.RedirectURL)
+	if err != nil || u.Scheme != "http" || u.Port() == "" || u.Port() == "0" || u.RawQuery != "" || u.Fragment != "" ||
+		(u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1" && u.Hostname() != "::1") {
+		return errors.New("auth.redirect_url must look like http://127.0.0.1:PORT/path or http://localhost:PORT/path")
 	}
 	return nil
 }
