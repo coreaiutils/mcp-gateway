@@ -1844,3 +1844,117 @@ func TestParallelSettledKeepsPartialResults(t *testing.T) {
 		}
 	})
 }
+
+func TestExecuteLimitsEachCall(t *testing.T) {
+	const (
+		callLimit = 150 * time.Millisecond
+		noAnswer  = " no answer within 150ms (default_rpc_timeout); set timeout_ms above 5000 to wait longer"
+	)
+	// The hung server connects but never answers tools/list or resources/read.
+	setup := func(t *testing.T) *sandbox.Gateway {
+		t.Helper()
+		srv := mcp.NewServer(&mcp.Implementation{Name: "hung", Version: "1"}, nil)
+		srv.AddResource(&mcp.Resource{URI: "x://y", Name: "y"}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			return &mcp.ReadResourceResult{}, nil
+		})
+		srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				if method == "tools/list" || method == "resources/read" {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return next(ctx, method, req)
+			}
+		})
+		m := manifest.DefaultManifest()
+		m.Gateway.BlobsDir = t.TempDir()
+		m.Gateway.TelemetryPath = ":memory:"
+		m.Gateway.DefaultRPCTimeout = manifest.Duration(callLimit)
+		m.Gateway.SandboxTimeout = manifest.Duration(5 * time.Second)
+		m.UpstreamServers["hung"] = &manifest.UpstreamServer{Transport: "stdio", Mode: "live", Command: manifest.CommandList{"in-memory"}}
+		gw, err := sandbox.NewGateway(t.Context(), m, sandbox.WithPoolOptions(upstream.WithTransportFactory(
+			func(context.Context, string, manifest.UpstreamServer) (mcp.Transport, error) {
+				ct, st := mcp.NewInMemoryTransports()
+				_, err := srv.Connect(t.Context(), st, nil)
+				return ct, err
+			})))
+		if err != nil {
+			t.Fatalf("NewGateway: %v", err)
+		}
+		t.Cleanup(func() { _ = gw.Close() })
+		gw.Pool().Mock().SetToolDelay("github__list_issues", 600*time.Millisecond)
+		gw.Pool().Mock().SetToolDelay("linear__update_task_status", 600*time.Millisecond)
+		return gw
+	}
+
+	for _, tc := range []struct {
+		name, code, want string
+		readOnly         bool
+	}{
+		{"read", `mcp.github.list_issues({})`, "github.list_issues:" + noAnswer, false},
+		{"write", `mcp.linear.update_task_status({})`, "linear.update_task_status:" + noAnswer, false},
+		{"resource", `resources.read("hung", "x://y")`, "resources.read(hung):" + noAnswer, false},
+		{"tool discovery", `mcp.hung.get({})`, "hung.get:" + noAnswer, false},
+		{"tool discovery in read-only mode", `mcp.hung.get({})`, "hung.get:" + noAnswer, true},
+		{"parallel", `mcp.parallel([{call: "prometheus.list_alerts"}, {call: "github.list_issues"}])`, "github.list_issues:" + noAnswer, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			_, err := setup(t).Execute(t.Context(), sandbox.ExecuteRequest{Code: tc.code, ForceReadOnly: tc.readOnly})
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("got %v, want %s", err, tc.want)
+			}
+			if d := time.Since(start); d < callLimit || d > 3*time.Second {
+				t.Fatalf("failed after %s, want about %s", d, callLimit)
+			}
+		})
+	}
+
+	t.Run("settled keeps the other results", func(t *testing.T) {
+		res, err := setup(t).Execute(t.Context(), sandbox.ExecuteRequest{Code: `
+			mcp.parallel([{call: "prometheus.list_alerts"}, {call: "github.list_issues"}, {call: "hung.a"}, {call: "hung.b"}], {settled: true})
+				.map(r => r.ok ? "ok" : r.error).join("|")`, ForceReadOnly: true})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		want := "ok|github.list_issues:" + noAnswer + "|hung.a:" + noAnswer + "|hung.b:" + noAnswer
+		if res.Result != want {
+			t.Fatalf("got  %v\nwant %s", res.Result, want)
+		}
+	})
+
+	t.Run("a longer timeout_ms removes the limit", func(t *testing.T) {
+		if _, err := setup(t).Execute(t.Context(), sandbox.ExecuteRequest{Code: `mcp.github.list_issues({})`, TimeoutMS: 5001}); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+	})
+
+	t.Run("a shorter timeout_ms still ends the program", func(t *testing.T) {
+		_, err := setup(t).Execute(t.Context(), sandbox.ExecuteRequest{Code: `mcp.github.list_issues({})`, TimeoutMS: 50})
+		if !errors.Is(err, sandbox.ErrExecutionTimeout) {
+			t.Fatalf("got %v", err)
+		}
+	})
+
+	t.Run("joining a longer fetch keeps the limit", func(t *testing.T) {
+		gw := setup(t)
+		done := make(chan error, 1)
+		go func() {
+			_, err := gw.Execute(t.Context(), sandbox.ExecuteRequest{Code: `mcp.github.list_issues({})`, TimeoutMS: 5001})
+			done <- err
+		}()
+		for gw.Pool().RPCCount() == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		_, err := gw.Execute(t.Context(), sandbox.ExecuteRequest{Code: `mcp.github.list_issues({})`})
+		if err == nil || err.Error() != "github.list_issues:"+noAnswer {
+			t.Fatalf("got %v", err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("the longer fetch failed: %v", err)
+		}
+		if n := gw.Pool().RPCCount(); n != 1 {
+			t.Fatalf("got %d upstream calls, want 1", n)
+		}
+	})
+}
