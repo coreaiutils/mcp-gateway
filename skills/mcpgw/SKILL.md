@@ -5,7 +5,7 @@ description: Configure, validate, troubleshoot, benchmark, and operate the mcpgw
 
 # mcpgw
 
-`mcpgw` is a pure-Go Code-Mode MCP Gateway (`v0.1.0`, manifest `v1.0`) that replaces `O(N)` upstream tool schemas with an **O(1) 2-tool MCP surface** (`search_tools` + `execute`, ~382 tokens), lazy singleflight upstream pooling (`stdio` / `http` / `sse`), a pure-Go `goja` JavaScript sandbox, a TTL response cache with per-server invalidation, a SHA-256 Context Firewall blob store, and a shared local UDS daemon (`daemon.sock` + companion `daemon.ro.sock`). All diagnostics log strictly to `stderr`.
+`mcpgw` is a pure-Go Code-Mode MCP Gateway (manifest `v1.0`) that replaces `O(N)` upstream tool schemas with an **O(1) 2-tool MCP surface** (`search_tools` + `execute`, ~382 tokens), lazy singleflight upstream pooling (`stdio` / `http` / `sse`), a pure-Go `goja` JavaScript sandbox, a TTL response cache with per-server invalidation, a SHA-256 Context Firewall blob store, and a shared local UDS daemon (`daemon.sock` + companion `daemon.ro.sock`). All diagnostics log strictly to `stderr`.
 
 ## 1. Locate or Build the Static Binary
 

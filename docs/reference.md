@@ -1,6 +1,6 @@
-# mcpgw Reference Manual (`v0.1.0`)
+# mcpgw Reference Manual
 
-Complete technical reference for [`mcpgw`](../README.md) (`v0.1.0`; manifest schema `v1.0`). For the quick tour and getting-started guide, start with the root [README.md](../README.md).
+Complete technical reference for [`mcpgw`](../README.md) (manifest schema `v1.0`). For the quick tour and getting-started guide, start with the root [README.md](../README.md).
 
 ## Contents
 
@@ -250,7 +250,7 @@ policy:
 
 ## Historical Live 5-Server Benchmark and Methodology
 
-Current `mcpgw v0.1.0` exposes a strictly `O(1)` 2-tool surface of **1,525 B (~382 tokens)** in `mcpgw bench`'s `tools/list` payload and `EstimateTokenFootprint()` (`mcpgw doctor --self-test` measures **1,583 B / ~396 tokens** including serialized `tools/list` fields, at `bytes / 4`). See [docs/designs/performance-roofline-proof.md](./designs/performance-roofline-proof.md) for the reproducible 53-benchmark suite (`mise run bench`), 10-run Mann-Whitney U before/after statistics, `mcpgw bench` comparison, and `pprof` roofline cycle-budget proof across all 9 runtime packages.
+`mcpgw` exposes a strictly `O(1)` 2-tool surface of **1,525 B (~382 tokens)** in `mcpgw bench`'s `tools/list` payload and `EstimateTokenFootprint()` (`mcpgw doctor --self-test` measures **1,583 B / ~396 tokens** including serialized `tools/list` fields, at `bytes / 4`). See [docs/designs/performance-roofline-proof.md](./designs/performance-roofline-proof.md) for the reproducible 53-benchmark suite (`mise run bench`), 10-run Mann-Whitney U before/after statistics, `mcpgw bench` comparison, and `pprof` roofline cycle-budget proof across all 9 runtime packages.
 
 The historical live 5-server (81-tool) reference table below was collected locally against 3D modeling, video editing, CLI utility, and speech-to-text MCP servers prior to the tool-description compaction (when `tools/list` was 466 tokens):
 
