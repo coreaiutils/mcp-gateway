@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 )
@@ -22,17 +21,11 @@ const (
 	// DefaultDialTimeout is the per-attempt Unix socket dial timeout.
 	DefaultDialTimeout = 2 * time.Second
 
-	bridgeBufSize   = 32 * 1024
 	initPollBackoff = 2 * time.Millisecond
 	maxPollBackoff  = 25 * time.Millisecond
+	// lockPollInterval is how long dialOrDaemonExit waits on the lock between dial attempts.
+	lockPollInterval = 100 * time.Millisecond
 )
-
-var bridgeBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, bridgeBufSize)
-		return &b
-	},
-}
 
 // ConnectOptions configures the transparent stdio <-> UDS daemon bridge used by `mcpgw connect`.
 type ConnectOptions struct {
@@ -60,7 +53,8 @@ type ConnectOptions struct {
 }
 
 // ConnectStdio bridges newline-delimited JSON-RPC 2.0 traffic between stdin/stdout and the
-// shared local UDS daemon with zero stdout pollution.
+// shared local UDS daemon with zero stdout pollution. If the daemon stops, the session stays open:
+// requests it had not answered fail, and the next request reconnects.
 func ConnectStdio(ctx context.Context, opts ConnectOptions, stdin io.Reader, stdout io.Writer) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -97,19 +91,27 @@ func ConnectStdio(ctx context.Context, opts ConnectOptions, stdin io.Reader, std
 		startTimeout = DefaultStartTimeout
 	}
 
-	conn, err := dialUnix(ctx, targetSockPath, dialTimeout)
-	if err != nil {
+	dial := func(ctx context.Context) (*net.UnixConn, error) {
+		conn, err := dialUnix(ctx, targetSockPath, dialTimeout)
+		if err == nil {
+			return conn, nil
+		}
 		if !opts.AutoStart {
-			return fmt.Errorf("shim: connect to daemon socket %q: %w", targetSockPath, err)
+			return nil, fmt.Errorf("shim: connect to daemon socket %q: %w", targetSockPath, err)
 		}
-		conn, err = ensureDaemonAndDial(ctx, primarySockPath, targetSockPath, startTimeout, dialTimeout, opts, logger)
-		if err != nil {
-			return err
-		}
+		return ensureDaemonAndDial(ctx, primarySockPath, targetSockPath, startTimeout, dialTimeout, opts, logger)
+	}
+	conn, err := dial(ctx)
+	if err != nil {
+		return err
 	}
 	defer conn.Close()
 
-	return bridgeStdio(ctx, conn, stdin, stdout)
+	return bridgeStdio(ctx, conn, stdin, stdout, &bridge{
+		redial:           dial,
+		handshakeTimeout: startTimeout,
+		logger:           logger,
+	})
 }
 
 func dialUnix(ctx context.Context, sockPath string, timeout time.Duration) (*net.UnixConn, error) {
@@ -158,8 +160,9 @@ func ensureDaemonAndDial(
 	}
 
 	// Re-check now that we hold the lock; another shim may have finished starting the daemon.
-	if conn, dialErr := dialUnix(ctx, targetSockPath, dialTimeout); dialErr == nil {
-		return conn, nil
+	conn, err := dialOrDaemonExit(ctx, targetSockPath, filepath.Join(sockDir, "daemon.lock"), startTimeout, dialTimeout)
+	if err != nil || conn != nil {
+		return conn, err
 	}
 
 	exe := strings.TrimSpace(opts.ExecutablePath)
@@ -211,6 +214,34 @@ func ensureDaemonAndDial(
 	go func() { _ = cmd.Wait() }()
 
 	return waitForDaemonReady(ctx, targetSockPath, logPath, startTimeout, dialTimeout)
+}
+
+// dialOrDaemonExit returns a connection if a daemon is accepting, or nil once none holds lockPath.
+// A stopping daemon closes its sockets before releasing the lock, and one started in between exits.
+func dialOrDaemonExit(ctx context.Context, sockPath, lockPath string, timeout, dialTimeout time.Duration) (*net.UnixConn, error) {
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("shim: open daemon lock %q: %w", lockPath, err)
+	}
+	defer lockFile.Close()
+
+	deadline := time.Now().Add(timeout)
+	for {
+		if conn, err := dialUnix(ctx, sockPath, dialTimeout); err == nil {
+			return conn, nil
+		}
+		err := flockContext(ctx, int(lockFile.Fd()), min(time.Until(deadline), lockPollInterval))
+		if err == nil {
+			// Closing the file releases the lock.
+			return nil, nil
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			return nil, fmt.Errorf("shim: wait for previous daemon: %w", err)
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("shim: a daemon still holds %q but does not accept connections after %s", lockPath, timeout)
+		}
+	}
 }
 
 func flockContext(ctx context.Context, fd int, timeout time.Duration) error {
@@ -289,75 +320,4 @@ func waitForDaemonReady(
 		}
 		backoff = min(backoff*2, maxPollBackoff)
 	}
-}
-
-func bridgeStdio(ctx context.Context, conn *net.UnixConn, stdin io.Reader, stdout io.Writer) error {
-	stopWatch := context.AfterFunc(ctx, func() {
-		_ = conn.Close()
-	})
-	defer stopWatch()
-
-	inErrCh := make(chan error, 1)
-	outErrCh := make(chan error, 1)
-
-	// stdin -> unix socket
-	go func() {
-		bufPtr := bridgeBufPool.Get().(*[]byte)
-		defer bridgeBufPool.Put(bufPtr)
-		_, err := io.CopyBuffer(conn, stdin, *bufPtr)
-		// Half-close write side so the daemon finishes sending any final JSON-RPC responses.
-		_ = conn.CloseWrite()
-		inErrCh <- err
-	}()
-
-	// unix socket -> stdout
-	go func() {
-		bufPtr := bridgeBufPool.Get().(*[]byte)
-		defer bridgeBufPool.Put(bufPtr)
-		_, err := io.CopyBuffer(stdout, conn, *bufPtr)
-		outErrCh <- err
-	}()
-
-	var outErr, inErr error
-	select {
-	case outErr = <-outErrCh:
-		// Daemon closed our connection; close socket and see if stdin exits promptly.
-		_ = conn.Close()
-		drainTimer := time.NewTimer(100 * time.Millisecond)
-		select {
-		case inErr = <-inErrCh:
-		case <-drainTimer.C:
-		}
-		drainTimer.Stop()
-	case inErr = <-inErrCh:
-		// Stdin reached EOF (or errored); wait for daemon to flush remaining responses until EOF.
-		select {
-		case outErr = <-outErrCh:
-		case <-ctx.Done():
-			_ = conn.Close()
-			outErr = <-outErrCh
-		}
-	case <-ctx.Done():
-		_ = conn.Close()
-		outErr = <-outErrCh
-		return ctx.Err()
-	}
-
-	if outErr != nil && !isIgnorableBridgeErr(outErr) {
-		return outErr
-	}
-	if inErr != nil && !isIgnorableBridgeErr(inErr) {
-		return inErr
-	}
-	return nil
-}
-
-func isIgnorableBridgeErr(err error) bool {
-	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) {
-		return true
-	}
-	if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) {
-		return true
-	}
-	return false
 }

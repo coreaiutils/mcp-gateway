@@ -8,7 +8,7 @@ Primary CLI entrypoint for the `mcpgw` Code-Mode MCP Gateway binary (`package ma
 - `[main.go:AppContext]` — Shared runtime context (`Ctx`, `Logger`) injected into every subcommand's `Run` method.
 - `[main.go:main]` — Process entrypoint configuring stderr-only `slog`, parsing CLI flags, trapping `SIGINT`/`SIGTERM`, and executing the selected subcommand.
 - `[cmd_serve.go:ServeCmd]` & `[cmd_serve.go:ServeCmd.Run]` — Initializes optional OpenTelemetry metrics (`metrics.Init`), runs the gateway over `stdio`, `uds`, or `http`, with optional `--watch` manifest hot-reload, `--read-only`, and `--bearer-token`, and flushes buffered OTel metrics on clean shutdown.
-- `[cmd_connect.go:ConnectCmd]` & `[cmd_connect.go:ConnectCmd.Run]` — Bridges `os.Stdin`/`os.Stdout` to the shared local UDS daemon via `daemon.ConnectStdio`, with optional auto-start, `--watch`, and `--read-only`.
+- `[cmd_connect.go:ConnectCmd]` & `[cmd_connect.go:ConnectCmd.Run]` — Bridges `os.Stdin`/`os.Stdout` to the shared local UDS daemon via `daemon.ConnectStdio`, reconnecting when the daemon restarts, with optional auto-start, `--watch`, and `--read-only`.
 - `[cmd_init.go:InitCmd]` & `[cmd_init.go:InitCmd.Run]` — Scans local client configs (`claude`, `codex`, `cursor`, `project`), optionally probes live upstreams, and writes `gateway_manifest.yaml`.
 - `[cmd_sync.go:SyncCmd]` & `[cmd_sync.go:SyncCmd.Run]` — Non-destructively merges newly discovered servers into an existing manifest with `--dry-run` preview support.
 - `[cmd_install.go:InstallCmd]` & `[cmd_install.go:InstallCmd.Run]` — Atomically registers `mcpgw` into Claude Code, Codex CLI, or Cursor configs with timestamped `.bak` backups.
