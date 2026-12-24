@@ -101,7 +101,7 @@ func TestToolErrorsHideResolvedURLSecret(t *testing.T) {
 	})
 	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
 	defer ts.Close()
-	sess, err := DialSession(t.Context(), "web", manifest.UpstreamServer{Transport: "http", URL: ts.URL + "/?key=${DEMO_KEY}"}, nil, nil, nil, SessionCallbacks{}, nil)
+	sess, err := DialSession(t.Context(), "web", manifest.UpstreamServer{Transport: "http", URL: ts.URL + "/?key=${DEMO_KEY}"}, nil, nil, nil, SessionCallbacks{}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

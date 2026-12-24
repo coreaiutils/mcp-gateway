@@ -82,7 +82,7 @@ func Stored(ctx context.Context, entry string) (bool, error) {
 
 // Delete removes the login stored under entry. It returns ErrLoginRequired if there is none.
 func Delete(ctx context.Context, entry string) error {
-	unlock, err := lockEntry(ctx, entry)
+	unlock, err := lockChangedLogin(ctx, entry)
 	if err != nil {
 		return err
 	}
@@ -123,18 +123,57 @@ func runOPQ(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
 	return out, nil
 }
 
-// lockEntry serializes changes to entry between processes. Servers that rotate refresh tokens
-// revoke the login when the same token is used twice.
-func lockEntry(ctx context.Context, entry string) (unlock func(), err error) {
-	home, err := os.UserHomeDir()
+// lockChangedLogin locks entry for a login or a logout, and makes every TokenCache drop its token.
+// A refresh waits for the same lock, so it cannot cache a token of the previous login.
+func lockChangedLogin(ctx context.Context, entry string) (unlock func(), err error) {
+	unlock, err = lockEntry(ctx, entry)
 	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(home, ".mcp_gateway")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	path, err := lockPath(entry)
+	if err == nil {
+		now := time.Now()
+		err = os.Chtimes(path, now, now)
+	}
+	if err != nil {
+		unlock()
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, entry+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	return unlock, nil
+}
+
+// loginChanged returns the time of the last login or logout, or zero if it is unknown.
+func loginChanged(entry string) time.Time {
+	path, err := lockPath(entry)
+	if err != nil {
+		return time.Time{}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return time.Time{}
+	}
+	return info.ModTime()
+}
+
+func lockPath(entry string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".mcp_gateway", entry+".lock"), nil
+}
+
+// lockEntry serializes changes to entry between processes. Servers that rotate refresh tokens
+// revoke the login when the same token is used twice.
+func lockEntry(ctx context.Context, entry string) (unlock func(), err error) {
+	path, err := lockPath(entry)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}

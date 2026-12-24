@@ -175,11 +175,13 @@ func TestCallback(t *testing.T) {
 }
 
 func TestHandler(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	var cache TokenCache
 	var calls int
 	next := refreshResult{}
 	var nextErr error
 	var remembered []string
-	h := NewHandler("linear", "entry", slog.New(slog.DiscardHandler), func(tok string) { remembered = append(remembered, tok) })
+	h := NewHandler("linear", "entry", slog.New(slog.DiscardHandler), func(tok string) { remembered = append(remembered, tok) }, &cache)
 	h.refresh = func(context.Context, string) (refreshResult, error) {
 		calls++
 		return next, nextErr
@@ -217,6 +219,7 @@ func TestHandler(t *testing.T) {
 	}
 
 	h.loginErr, calls, nextErr = nil, 0, nil
+	h.Connected()
 	next.Token = accessToken{Value: "first", Expiry: time.Now().Add(time.Hour)}
 	check("first use", "first", 1)
 	check("still valid", "first", 1)
@@ -253,5 +256,57 @@ func TestHandler(t *testing.T) {
 	check("after a new login", "fourth", 5)
 	if got := strings.Join(remembered, " "); got != "first second third fourth" {
 		t.Fatalf("tokens given to the redactor: %s", got)
+	}
+
+	reconnect := func() {
+		refresh := h.refresh
+		remembered = nil
+		h = NewHandler("linear", "entry", h.logger, h.remember, &cache)
+		h.refresh = refresh
+	}
+	reconnect()
+	check("new session", "fourth", 5)
+	if len(remembered) != 1 {
+		t.Fatal("the redactor of the new session does not know the cached token")
+	}
+
+	// A login or a logout, even in another process, must reach the next session.
+	unlock, err := lockChangedLogin(t.Context(), "entry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	next.Token.Value = "fifth"
+	reconnect()
+	check("session after a login", "fifth", 6)
+
+	// A cached token does not make a session count as connected.
+	reconnect()
+	nextErr = ErrLoginRequired
+	for range 2 {
+		if err := answer(http.StatusUnauthorized, "fifth", ""); !errors.Is(err, ErrLoginRequired) {
+			t.Fatalf("revoked login: %v", err)
+		}
+	}
+	if calls != 7 {
+		t.Fatalf("a revoked login was looked up %d times while connecting", calls-6)
+	}
+	nextErr, next.Token.Value = nil, "sixth"
+	reconnect()
+	check("a rejected token is not cached", "sixth", 8)
+
+	// A login that ends during a refresh makes the refreshed token stale.
+	h.refresh = func(ctx context.Context, entry string) (refreshResult, error) {
+		unlock, err := lockChangedLogin(ctx, entry)
+		if err == nil {
+			unlock()
+		}
+		return refreshResult{Token: accessToken{Value: "old"}}, err
+	}
+	if err := answer(http.StatusUnauthorized, "sixth", ""); err != nil {
+		t.Fatal(err)
+	}
+	if tok := cache.load("entry"); tok.Value != "" {
+		t.Fatalf("cached %q, which can belong to the previous login", tok.Value)
 	}
 }
