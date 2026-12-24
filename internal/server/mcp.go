@@ -150,7 +150,7 @@ func (g *GatewayServer) NewMCPServerWithOptions(ctx context.Context, opts Server
 			Version: g.version,
 		},
 		&mcp.ServerOptions{
-			Logger:      g.logger,
+			Logger:      slog.New(sdkLogHandler{g.logger.Handler()}),
 			SchemaCache: g.schemaCache,
 			Capabilities: &mcp.ServerCapabilities{
 				Tools: &mcp.ToolCapabilities{

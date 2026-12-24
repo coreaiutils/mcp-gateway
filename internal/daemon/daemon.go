@@ -391,6 +391,13 @@ func (d *Daemon) startUDS(runCtx context.Context) error {
 		return fmt.Errorf("daemon: flock %q: %w", lockPath, err)
 	}
 
+	// A PID left by a crash must not be taken for the current lock holder.
+	if err := os.Remove(pidPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+		return fmt.Errorf("daemon: remove stale pid file %q: %w", pidPath, err)
+	}
+
 	// Stale socket cleanup is safe because we hold the exclusive flock.
 	if err := os.Remove(sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)

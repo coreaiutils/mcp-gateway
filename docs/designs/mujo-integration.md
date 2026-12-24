@@ -156,7 +156,7 @@ When a mutating MCP call completes on `daemon.sock`, even with an error, `mcpgw`
 Clean shutdown of the host daemon when the batch finishes:
 
 ```bash
-kill "$(cat ~/.mcp_gateway/daemon.pid)"
+mcpgw daemon stop
 ```
 
 ---
