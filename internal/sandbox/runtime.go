@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -325,7 +326,7 @@ func (g *Gateway) Execute(ctx context.Context, req ExecuteRequest) (*ExecuteResu
 
 	if err := ctx.Err(); err != nil {
 		timeout := g.effectiveSandboxTimeout(g.snap.Load(), req.TimeoutMS)
-		outErr := g.redactError(formatRunError(ctx, false, err, timeout))
+		outErr := g.redactError(formatRunError(ctx, false, err, timeout, ""))
 		g.recordTelemetry(ctx, "execute", elapsedMS(start), 0, 0, 0, outErr)
 		return nil, outErr
 	}
@@ -396,8 +397,18 @@ func (g *Gateway) Execute(ctx context.Context, req ExecuteRequest) (*ExecuteResu
 		offloads = int(rt.blobOffloads.Load())
 	}
 
+	runError := func(err error) error {
+		expired, waiting := timedOut, ""
+		if rt != nil {
+			// Calls hit the deadline slightly before the timer interrupts the VM.
+			expired = expired || (errors.Is(err, context.DeadlineExceeded) && !time.Now().Before(rt.deadline))
+			waiting = rt.unfinishedCalls()
+		}
+		return g.redactError(formatRunError(ctx, expired, err, timeout, waiting))
+	}
+
 	if runErr != nil {
-		outErr := g.redactError(formatRunError(ctx, timedOut, runErr, timeout))
+		outErr := runError(runErr)
 		g.recordTelemetry(ctx, "execute", elapsedMS(start), rpcs, hits, offloads, outErr)
 		return nil, outErr
 	}
@@ -410,11 +421,11 @@ func (g *Gateway) Execute(ctx context.Context, req ExecuteRequest) (*ExecuteResu
 			case goja.PromiseStateFulfilled:
 				exported = exportJSValue(promise.Result())
 			case goja.PromiseStateRejected:
-				rejErr := g.redactError(formatRunError(ctx, timedOut, extractPromiseRejection(promise.Result()), timeout))
+				rejErr := runError(extractPromiseRejection(promise.Result()))
 				g.recordTelemetry(ctx, "execute", elapsedMS(start), rpcs, hits, offloads, rejErr)
 				return nil, rejErr
 			case goja.PromiseStatePending:
-				pendErr := g.redactError(formatRunError(ctx, timedOut, errors.New("sandbox: unresolved pending promise"), timeout))
+				pendErr := runError(errors.New("sandbox: unresolved pending promise"))
 				g.recordTelemetry(ctx, "execute", elapsedMS(start), rpcs, hits, offloads, pendErr)
 				return nil, pendErr
 			}
@@ -621,7 +632,8 @@ func startsWithStatementKeyword(code string) bool {
 	return false
 }
 
-func formatRunError(baseCtx context.Context, timedOut bool, runErr error, timeout time.Duration) error {
+// formatRunError adds waiting, the output of unfinishedCalls, to timeouts and cancellations.
+func formatRunError(baseCtx context.Context, timedOut bool, runErr error, timeout time.Duration, waiting string) error {
 	var stackErr *goja.StackOverflowError
 	if errors.As(runErr, &stackErr) {
 		return fmt.Errorf("sandbox: call stack size exceeded (max %d): %w", maxSandboxCallStackSize, stackErr)
@@ -629,18 +641,18 @@ func formatRunError(baseCtx context.Context, timedOut bool, runErr error, timeou
 	var interrupted *goja.InterruptedError
 	if errors.As(runErr, &interrupted) {
 		if timedOut || errors.Is(baseCtx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("%w after %s: %w", ErrExecutionTimeout, timeout, context.DeadlineExceeded)
+			return fmt.Errorf("%w after %s%s: %w", ErrExecutionTimeout, timeout, waiting, context.DeadlineExceeded)
 		}
 		if baseCtx.Err() != nil {
-			return fmt.Errorf("sandbox: execution cancelled: %w", baseCtx.Err())
+			return fmt.Errorf("sandbox: execution cancelled%s: %w", waiting, baseCtx.Err())
 		}
 		return fmt.Errorf("%w: %v", ErrExecutionTimeout, interrupted.Value())
 	}
 	if timedOut || errors.Is(baseCtx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("%w after %s: %w", ErrExecutionTimeout, timeout, context.DeadlineExceeded)
+		return fmt.Errorf("%w after %s%s: %w", ErrExecutionTimeout, timeout, waiting, context.DeadlineExceeded)
 	}
 	if baseCtx.Err() != nil && errors.Is(runErr, baseCtx.Err()) {
-		return fmt.Errorf("sandbox: execution cancelled: %w", baseCtx.Err())
+		return fmt.Errorf("sandbox: execution cancelled%s: %w", waiting, baseCtx.Err())
 	}
 	// Preserve clean unwrapped Go errors thrown via vm.NewGoError(err) consistently across sync and async execution.
 	var jsExc *goja.Exception
@@ -714,6 +726,48 @@ type execRuntime struct {
 	logs           []string
 	dryRunCalls    []DryRunCall
 	invalidatedSet map[string]struct{}
+	calls          []*upstreamCall
+}
+
+// upstreamCall is a call that is running or that the end of the program cut short.
+type upstreamCall struct {
+	name    string
+	start   time.Time
+	elapsed time.Duration
+}
+
+func (rt *execRuntime) startCall(name string) *upstreamCall {
+	c := &upstreamCall{name: name, start: time.Now()}
+	rt.mu.Lock()
+	rt.calls = append(rt.calls, c)
+	rt.mu.Unlock()
+	return c
+}
+
+// endCall forgets c, unless it failed because the program ran out of time or was cancelled.
+func (rt *execRuntime) endCall(c *upstreamCall, err error) {
+	cutShort := err != nil && (rt.checkNotAborted(rt.baseCtx) != nil || !time.Now().Before(rt.deadline))
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if cutShort {
+		c.elapsed = time.Since(c.start)
+		return
+	}
+	rt.calls = slices.DeleteFunc(rt.calls, func(other *upstreamCall) bool { return other == c })
+}
+
+// unfinishedCalls names the calls that were cut short and how long each one had been running.
+func (rt *execRuntime) unfinishedCalls() string {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if len(rt.calls) == 0 {
+		return ""
+	}
+	parts := make([]string, len(rt.calls))
+	for i, c := range rt.calls {
+		parts[i] = fmt.Sprintf("%s (%.1fs)", c.name, c.elapsed.Seconds())
+	}
+	return " while waiting for " + strings.Join(parts, ", ")
 }
 
 func (rt *execRuntime) bindSelectiveGlobals(cp *compiledProgram) error {
@@ -1110,12 +1164,15 @@ func (p *resourcesProxy) Get(key string) goja.Value {
 			}
 			server := strings.TrimSpace(call.Arguments[0].String())
 			uri := strings.TrimSpace(call.Arguments[1].String())
+			name := "resources.read(" + server + ")"
+			tracked := cur.startCall(name)
 			rpcCtx, cancel := cur.rpcContext(cur.baseCtx)
 			data, mimeType, err := cur.gw.pool.ReadResource(rpcCtx, server, uri)
 			cancel()
+			cur.endCall(tracked, err)
 			cur.upstreamRPCs.Add(1)
 			if err != nil {
-				panic(cur.vm.NewGoError(cur.gw.redactError(err)))
+				panic(cur.vm.NewGoError(cur.gw.redactError(fmt.Errorf("%s: %w", name, err))))
 			}
 			if isBinaryMIME(mimeType, data) {
 				ref, putErr := cur.gw.blobs.Put(mimeType, data)
@@ -1682,7 +1739,7 @@ func splitCallExpr(expr string) (server, tool string, ok bool) {
 
 // --- Core single-tool dispatch (policy -> dry_run -> cache / upstream -> unwrap -> invalidate) ---
 
-func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, args map[string]any) (any, error) {
+func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, args map[string]any) (_ any, err error) {
 	if err := rt.checkNotAborted(ctx); err != nil {
 		return nil, err
 	}
@@ -1692,6 +1749,10 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 	if !ok || srvEntry == nil {
 		return nil, rt.gw.redactError(fmt.Errorf("%w: %q", upstream.ErrUnknownServer, server))
 	}
+
+	name := server + "." + tool
+	tracked := rt.startCall(name)
+	defer func() { rt.endCall(tracked, err) }()
 
 	// Explicit server call clears any cached SearchTools offline cooldown for this server (0 locks when count == 0).
 	rt.gw.clearOfflineCooldown(server)
@@ -1739,7 +1800,7 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 			return rt.unwrapCallToolResult(res)
 		})
 		if loadErr != nil {
-			return nil, rt.gw.redactError(loadErr)
+			return nil, rt.gw.redactError(fmt.Errorf("%s: %w", name, loadErr))
 		}
 		if hit {
 			rt.cacheHits.Add(1)
@@ -1769,11 +1830,11 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 	rt.mu.Unlock()
 
 	if callErr != nil {
-		return nil, rt.gw.redactError(callErr)
+		return nil, rt.gw.redactError(fmt.Errorf("%s: %w", name, callErr))
 	}
 	unwrapped, unwrapErr := rt.unwrapCallToolResult(res)
 	if unwrapErr != nil {
-		return nil, rt.gw.redactError(unwrapErr)
+		return nil, rt.gw.redactError(fmt.Errorf("%s: %w", name, unwrapErr))
 	}
 
 	return unwrapped, nil
