@@ -279,3 +279,40 @@ func TestProbeResolvesArgs(t *testing.T) {
 		t.Errorf("probed child args = %q, want %q", got, want)
 	}
 }
+
+func TestProbeChildEnvironmentMatchesRuntime(t *testing.T) {
+	t.Setenv("PROBE_OTHER_TOKEN", "other-service-token")
+	t.Setenv("PROBE_SHARED", "shared")
+	out := filepath.Join(t.TempDir(), "env")
+	ProbeServers(t.Context(), map[string]manifest.UpstreamServer{"child": {
+		Transport:  "stdio",
+		Mode:       "live",
+		Command:    manifest.CommandList{"/bin/sh", "-c", `printf '%s|%s' "$PROBE_OTHER_TOKEN" "$PROBE_SHARED" > "$0"`, out},
+		InheritEnv: []string{"PROBE_SHARED"},
+	}}, 5*time.Second)
+	got, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "|shared" {
+		t.Errorf("probed child saw %q, want only the inherited variable", got)
+	}
+}
+
+func TestCodexEnvVarsBecomeInheritEnv(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	config := `[mcp_servers.demo]
+command = "demo"
+env_vars = ["LOCAL_TOKEN", { name = "NAMED", source = "local" }, { name = "PLAIN" }, { name = "REMOTE", source = "remote" }, "not valid"]
+`
+	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := &DiscoveryResult{Servers: map[string]*DiscoveredServer{}}
+	if err := discoverCodexTOML(path, res); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := res.Servers["demo"].Server.InheritEnv, []string{"LOCAL_TOKEN", "NAMED", "PLAIN"}; !slices.Equal(got, want) {
+		t.Errorf("InheritEnv = %q, want %q", got, want)
+	}
+}

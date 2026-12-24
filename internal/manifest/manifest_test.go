@@ -377,6 +377,22 @@ upstream_servers:
 			wantErr: "max_output_bytes must be positive",
 		},
 		{
+			name: "inherit_env entry with a value",
+			yaml: `
+upstream_servers:
+  gh: { transport: stdio, mode: mock, inherit_env: ["TOKEN=x"] }
+`,
+			wantErr: "inherit_env[0]",
+		},
+		{
+			name: "inherit_env entry with a placeholder",
+			yaml: `
+upstream_servers:
+  gh: { transport: stdio, mode: mock, inherit_env: ["*", "${TOKEN}"] }
+`,
+			wantErr: "inherit_env[1]",
+		},
+		{
 			name: "invalid policy.default_action",
 			yaml: `
 upstream_servers:

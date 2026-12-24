@@ -32,7 +32,7 @@
 
 ## Side Effects
 - `[discover.go:DiscoverConfigs]` — Reads local client configuration files from disk (`~/.claude.json`, `~/.codex/config.toml`, `~/.cursor/mcp.json`, `.mcp.json`).
-- `[discover.go:ProbeServersWithOptions]` — Spawns upstream `stdio` subprocesses (inheriting `os.Environ()` plus expanded `srv.Env`) or sends HTTP/SSE network requests (with expanded headers/bearer tokens from `os.LookupEnv`) to execute MCP `initialize`, `tools/list`, and `resources/list` RPCs.
+- `[discover.go:ProbeServersWithOptions]` — Spawns upstream `stdio` subprocesses (with `policy.ChildEnv` plus expanded `srv.Env`) or sends HTTP/SSE network requests (with expanded headers/bearer tokens from `os.LookupEnv`) to execute MCP `initialize`, `tools/list`, and `resources/list` RPCs.
 - `[install.go:InstallClient]` — Reads the target client config, creates parent directories (`0755`), writes a timestamped `.bak` backup file, and atomically writes, `fsync`s, and renames a temporary file (`.mcpgw-config-*.tmp`) onto the target config path (skipped when `DryRun` is true).
 
 ## Verification

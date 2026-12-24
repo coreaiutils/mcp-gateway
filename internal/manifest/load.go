@@ -76,6 +76,7 @@ var (
 		"args":             {},
 		"url":              {},
 		"env":              {},
+		"inherit_env":      {},
 		"headers":          {},
 		"bearer_token_env": {},
 		"auth":             {},
@@ -374,6 +375,11 @@ func (m *Manifest) Validate() error {
 		case "live", "mock":
 		default:
 			errs = append(errs, fmt.Errorf("upstream_servers.%s: unsupported mode %q (want live or mock)", name, srv.Mode))
+		}
+		for i, env := range srv.InheritEnv {
+			if env != "*" && !IsValidIdentifier(env) {
+				errs = append(errs, fmt.Errorf("upstream_servers.%s: inherit_env[%d] %q must be a variable name or \"*\"", name, i, env))
+			}
 		}
 		if srv.IdleTimeout.Duration() < 0 {
 			errs = append(errs, fmt.Errorf("upstream_servers.%s: idle_timeout must be non-negative", name))
