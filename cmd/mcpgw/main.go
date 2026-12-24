@@ -27,6 +27,7 @@ type CLI struct {
 	Serve   ServeCmd   `cmd:"" help:"Run the MCP gateway server (stdio, uds, or http)."`
 	Connect ConnectCmd `cmd:"" help:"Bridge stdio to the shared local UDS daemon (auto-starts daemon if needed)."`
 	Daemon  DaemonCmd  `cmd:"" help:"Inspect or stop the shared local UDS daemon."`
+	Auth    AuthCmd    `cmd:"" help:"Sign in to remote MCP servers that use OAuth."`
 	Init    InitCmd    `cmd:"" help:"Discover local MCP client configs, probe servers, and generate gateway_manifest.yaml."`
 	Sync    SyncCmd    `cmd:"" help:"Non-destructively merge newly discovered MCP servers/tools into an existing manifest."`
 	Install InstallCmd `cmd:"" help:"Install mcpgw into Claude Code, Codex CLI, or Cursor configs with timestamped backups."`

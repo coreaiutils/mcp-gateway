@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // minScrubLength keeps very short values, such as "1" or "on", from blanking out
@@ -19,11 +20,12 @@ var escapablePlaceholderRe = regexp.MustCompile(`\$?\$\{[A-Za-z_][A-Za-z0-9_]*\}
 // it substituted. Upstreams and net/http echo arguments and URLs in their errors, and
 // pattern-based redaction cannot recognize an arbitrary secret.
 //
-// Expand must not run concurrently with Redact.
+// Remember and Redact may run concurrently, because access tokens change during a session.
 type Expander struct {
 	// Resolve returns the value of a ${NAME} or secret:// reference.
 	Resolve func(ref string) (string, error)
 
+	mu    sync.RWMutex
 	scrub []string
 }
 
@@ -61,6 +63,8 @@ func (e *Expander) resolve(ref string) (string, error) {
 
 // Remember makes Redact hide val, for secrets that reach the output inside another value.
 func (e *Expander) Remember(val string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	for _, form := range echoedForms(val) {
 		if len(form) >= minScrubLength && !slices.Contains(e.scrub, form) {
 			e.scrub = append(e.scrub, form)
@@ -72,6 +76,8 @@ func (e *Expander) Remember(val string) {
 
 // Redact replaces every value substituted by Expand with RedactedPlaceholder.
 func (e *Expander) Redact(s string) string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	for _, val := range e.scrub {
 		s = strings.ReplaceAll(s, val, RedactedPlaceholder)
 	}

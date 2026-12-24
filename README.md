@@ -170,7 +170,7 @@ Tasks and toolchain versions are defined in [mise.toml](./mise.toml).
 | :--- | :--- | :--- |
 | Reference Manual | [./docs/reference.md](./docs/reference.md) | Full tool contract, CLI flags, manifest/policy YAML, security model, invariants, and live benchmarks |
 | CLI Entrypoint | [./cmd/README.md](./cmd/README.md) | Executable CLI wiring for `cmd/mcpgw` |
-| Core Packages | [./internal/README.md](./internal/README.md) | Package contracts across all 13 `internal/*` packages |
+| Core Packages | [./internal/README.md](./internal/README.md) | Package contracts across all 14 `internal/*` packages |
 | Design Sitemap | [./docs/designs/SITEMAP.md](./docs/designs/SITEMAP.md) | Index of design specs, reference docs, and architecture diagrams |
 | Performance Proof | [./docs/designs/performance-roofline-proof.md](./docs/designs/performance-roofline-proof.md) | 53-benchmark suite, Mann-Whitney U proofs, and `pprof` roofline analysis |
 | `mujo` Integration | [./docs/designs/mujo-integration.md](./docs/designs/mujo-integration.md) | Dual-plane parallel agent workflow and unified OpenTelemetry setup |

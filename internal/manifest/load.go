@@ -91,6 +91,7 @@ var (
 	}
 	allowedAuthKeys = map[string]struct{}{
 		"type":          {},
+		"grant":         {},
 		"token":         {},
 		"token_env":     {},
 		"client_id":     {},
@@ -322,6 +323,28 @@ func (m *Manifest) ApplyDefaults() {
 	}
 }
 
+func validateGrant(srv *UpstreamServer) error {
+	auth := srv.Auth
+	switch auth.Grant {
+	case "", GrantClientCredentials, GrantAuthorizationCode:
+	default:
+		return fmt.Errorf("unsupported auth.grant %q (want %s or %s)", auth.Grant, GrantClientCredentials, GrantAuthorizationCode)
+	}
+	if auth.Grant != "" && auth.Type != "oauth2" {
+		return errors.New("auth.grant requires auth.type oauth2")
+	}
+	if auth.Grant != GrantAuthorizationCode {
+		return nil
+	}
+	if srv.Transport != "http" {
+		return fmt.Errorf("auth.grant %s requires the http transport", GrantAuthorizationCode)
+	}
+	if auth.ClientID != "" || auth.ClientSecret != "" || auth.TokenURL != "" || auth.Token != "" || auth.TokenEnv != "" || srv.BearerTokenEnv != "" {
+		return fmt.Errorf("auth.grant %s accepts only scopes, because the login supplies the credentials", GrantAuthorizationCode)
+	}
+	return nil
+}
+
 // Validate checks server identifiers, bounds, transport constraints, policies, and regexes.
 func (m *Manifest) Validate() error {
 	var errs []error
@@ -403,6 +426,9 @@ func (m *Manifest) Validate() error {
 			case "", "none", "bearer", "oauth2":
 			default:
 				errs = append(errs, fmt.Errorf("upstream_servers.%s: unsupported auth.type %q", name, srv.Auth.Type))
+			}
+			if err := validateGrant(srv); err != nil {
+				errs = append(errs, fmt.Errorf("upstream_servers.%s: %w", name, err))
 			}
 		}
 	}

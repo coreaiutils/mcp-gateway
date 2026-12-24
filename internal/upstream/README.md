@@ -60,7 +60,7 @@ Persistent multiplexed upstream MCP client pool, transport session manager, and 
 - `[pool.go:NewPool]` & `[pool.go:Pool.idleReaperLoop]` — Spawns a background goroutine on a ticker (`reaperInterval`, default 30s) that closes and removes dead or idle sessions exceeding `IdleTimeout` (`[pool.go:Pool.reapIdleSessions]`).
 - `[pool.go:Pool.ListAllTools]` & `[pool.go:Pool.ListAllResources]` — Spawns bounded concurrent goroutines (up to `maxListConcurrency` = 8) when querying multiple live servers.
 - `[session.go:DialSession]` & `[session.go:buildStdioTransport]` — Spawns external OS subprocesses via `mcp.CommandTransport`, passes the child only `policy.ChildEnv` plus its `env` block, creates a stderr pipe + scanner goroutine, and spawns a `cs.Wait()` crash-monitor goroutine.
-- `[session.go:buildHTTPClient]` — Opens outbound HTTP/SSE connections and, for `oauth2` auth, performs client-credentials token requests via `golang.org/x/oauth2/clientcredentials`.
+- `[session.go:buildHTTPClient]` — Opens outbound HTTP/SSE connections and, for `oauth2` auth, performs client-credentials token requests via `golang.org/x/oauth2/clientcredentials`. With `grant: authorization_code`, `[session.go:DialSession]` uses `oauth.Handler` instead.
 - `[pool.go:Pool.CallToolWithRetry]`, `[pool.go:Pool.ListTools]`, `[pool.go:Pool.ListResources]`, `[pool.go:Pool.ReadResource]`, `[pool.go:Pool.Ping]` — Executes network/IPC RPCs, mutates `rpcCount` and `rpcHistory`, and updates session `lastUsed` timestamps.
 
 ## Verification
