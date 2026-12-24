@@ -108,6 +108,8 @@ cp ~/.claude.json.<UTC-timestamp>.bak ~/.claude.json
 kill "$(cat ~/.mcp_gateway/daemon.pid)"
 ```
 
+- **Reconnection:** `mcpgw connect` keeps the client's session open when the daemon stops, so a restart or an upgrade does not require reconnecting the client. The next request starts a daemon again (or, with `--no-auto-start`, dials one that you started) and replays the client's `initialize`. A request that was already sent when the daemon stopped fails with a JSON-RPC error and is never resent, because a write may already have taken effect. If no daemon can be reached, the request fails and the following one tries again. A running `connect` process keeps its own version until the client restarts it.
+
 ---
 
 ## OpenTelemetry Metrics

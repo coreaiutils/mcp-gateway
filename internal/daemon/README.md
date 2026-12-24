@@ -1,7 +1,7 @@
 # internal/daemon
 
 ## Overview
-Shared local daemon host and stdio-to-UDS client shim for `mcpgw`. The daemon multiplexes one `*server.GatewayServer` across concurrent Unix domain socket clients (on both a primary read-write socket and a companion read-only `.ro.sock`) and/or a Streamable HTTP listener exposing `/mcp`, `/healthz`, and `/metrics`. The shim (`ConnectStdio`) transparently bridges newline-delimited JSON-RPC 2.0 over stdio to the UDS daemon using pooled 32 KiB copy buffers, optionally auto-starting it in the background with cancellable flock coordination and progressive backoff.
+Shared local daemon host and stdio-to-UDS client shim for `mcpgw`. The daemon multiplexes one `*server.GatewayServer` across concurrent Unix domain socket clients (on both a primary read-write socket and a companion read-only `.ro.sock`) and/or a Streamable HTTP listener exposing `/mcp`, `/healthz`, and `/metrics`. The shim (`ConnectStdio`) transparently bridges newline-delimited JSON-RPC 2.0 over stdio to the UDS daemon and reconnects when it restarts, optionally auto-starting it in the background with cancellable flock coordination and progressive backoff.
 
 ## Interface
 - `[daemon.go:DefaultSocketPath]` — Default Unix domain socket path (`"~/.mcp_gateway/daemon.sock"`).
@@ -27,7 +27,7 @@ Shared local daemon host and stdio-to-UDS client shim for `mcpgw`. The daemon mu
 - `[shim.go:DefaultStartTimeout]` — Default timeout waiting for an auto-started daemon socket (`10 * time.Second`).
 - `[shim.go:DefaultDialTimeout]` — Default per-attempt UDS dial timeout (`2 * time.Second`).
 - `[shim.go:ConnectOptions]` — Configuration for the stdio-to-UDS shim (socket, manifest, log, auto-start, read-only, extra args, logger).
-- `[shim.go:ConnectStdio]` — Bridges `stdin`/`stdout` to the shared local UDS daemon, auto-starting it when configured.
+- `[shim.go:ConnectStdio]` — Bridges `stdin`/`stdout` to the shared local UDS daemon, auto-starting it when configured and reconnecting if it stops.
 
 ## Invariants
 - `[daemon.go:New]` — Requires a non-nil `*server.GatewayServer` and at least one of `SocketPath` or `HTTPListen`; precomputes `expectedAuthHeader []byte` once at construction.
@@ -35,15 +35,18 @@ Shared local daemon host and stdio-to-UDS client shim for `mcpgw`. The daemon mu
 - `[daemon.go:Daemon.Start]` & `[daemon.go:Daemon.startUDS]` — `Start` may only be called once and rolls back via `Shutdown` on partial startup failure; UDS startup enforces single-instance exclusivity with non-blocking `syscall.Flock(LOCK_EX|LOCK_NB)` (returning `ErrAlreadyRunning` on contention), removes stale sockets only while holding the lock, and sets `0o700` on the socket directory and `0o600` on lockfile, sockets, and PID file.
 - `[daemon.go:Daemon.startUDS]` & `[daemon.go:Daemon.handleUDSConn]` — Connections accepted on the companion `.ro.sock` enforce `server.ServerOptions{ForceReadOnly: true}` per session.
 - `[daemon.go:Daemon.Shutdown]` — Safe to call multiple times via `sync.Once`; bounds goroutine drain wait by `ctx` (or `ShutdownGrace`).
-- `[shim.go:ConnectStdio]`, `[shim.go:ensureDaemonAndDial]`, `[shim.go:flockContext]` & `[shim.go:waitForDaemonReady]` — Requires non-nil `stdin` and `stdout`; serializes concurrent auto-start attempts with non-blocking `flock` + progressive backoff (`2ms -> 4ms -> 8ms -> 16ms -> 25ms`) honoring `ctx` and `startTimeout` cancellation on `daemon.spawn.lock`, re-dials before spawning, launches the detached daemon with `Setsid: true`, `cmd.Stdout = nil` (zero stdout pollution), and `cmd.Stderr` redirected to `daemon.log`, and waits for socket readiness with the same progressive backoff.
-- `[shim.go:bridgeStdio]` — Copies bidirectionally using pooled 32 KiB `*[]byte` buffers (`bridgeBufPool` + `io.CopyBuffer`, returned per goroutine for race safety), calls `conn.CloseWrite()` on stdin EOF so the daemon flushes remaining JSON-RPC responses cleanly before exit, and bounds drain with a stopped `time.NewTimer`.
+- `[shim.go:ConnectStdio]`, `[shim.go:ensureDaemonAndDial]`, `[shim.go:flockContext]` & `[shim.go:waitForDaemonReady]` — Requires non-nil `stdin` and `stdout`; serializes concurrent auto-start attempts with non-blocking `flock` + progressive backoff (`2ms -> 4ms -> 8ms -> 16ms -> 25ms`) honoring `ctx` and `startTimeout` cancellation on `daemon.spawn.lock`, re-dials and waits for a stopping daemon before spawning, launches the detached daemon with `Setsid: true`, `cmd.Stdout = nil` (zero stdout pollution), and `cmd.Stderr` redirected to `daemon.log`, and waits for socket readiness with the same progressive backoff.
+- `[shim.go:dialOrDaemonExit]` — Before spawning, waits until no process holds `daemon.lock` or a daemon accepts connections, because a stopping daemon closes its sockets before it releases the lock.
+- `[bridge.go:bridgeStdio]` — Relays whole JSON-RPC messages and outlives daemon connections; returns when `stdin` ends (after `conn.CloseWrite()` and the daemon's remaining answers), when `stdout` fails, or when `ctx` ends.
+- `[bridge.go:bridge.deliver]` — Reconnects only for requests, and resends a request only when its write was cut before the last byte. Delivered requests that lose their connection get a JSON-RPC error (`-32000`) and are never resent.
+- `[bridge.go:bridge.reconnect]` — Waits for the old connection's `receive` to finish, replays the client's `initialize` and `notifications/initialized`, drops the duplicate `initialize` answer, and announces `tools/list_changed` and `resources/list_changed`.
 
 ## Side Effects
 - `[daemon.go:Daemon.startUDS]` & `[daemon.go:Daemon.Shutdown]` — Creates socket directory, acquires/releases `flock` on `daemon.lock`, binds/chmods/unlinks Unix sockets (`daemon.sock`, `daemon.ro.sock`), and writes/removes `daemon.pid`.
 - `[daemon.go:Daemon.startHTTP]` & `[daemon.go:Daemon.acceptUDSLoop]` — Binds TCP/Unix listeners and spawns background goroutines for HTTP serving, UDS accept loops, and per-client MCP sessions.
 - `[daemon.go:Daemon.handleMetrics]` — Reads live stats from the gateway's cache, BM25 index, blob store, upstream pool, and telemetry store.
 - `[shim.go:ensureDaemonAndDial]`, `[shim.go:flockContext]` & `[shim.go:waitForDaemonReady]` — Creates socket/log directories, polls/acquires/releases `daemon.spawn.lock`, opens/appends `daemon.log`, spawns a detached background `mcpgw serve --transport uds` child process, and dials the target UDS until ready.
-- `[shim.go:ConnectStdio]` & `[shim.go:bridgeStdio]` — Dials the Unix domain socket, borrows/returns 32 KiB buffers from `bridgeBufPool`, and copies bytes bidirectionally between `stdin`/`stdout` and the socket.
+- `[shim.go:ConnectStdio]` & `[bridge.go:bridge.attach]` — Dials the Unix domain socket and runs one goroutine per connection to relay daemon messages, plus one that reads `stdin`.
 
 ## Verification
 - Run: `go test -count=1 ./internal/daemon`
