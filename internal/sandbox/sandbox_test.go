@@ -2032,3 +2032,70 @@ func TestExecuteSurvivesAnotherProgramStopping(t *testing.T) {
 		})
 	}
 }
+
+func TestExecuteExplainsUnlistedTools(t *testing.T) {
+	m := manifest.DefaultManifest()
+	m.Gateway.BlobsDir = t.TempDir()
+	m.Gateway.TelemetryPath = ":memory:"
+	m.UpstreamServers["down"] = &manifest.UpstreamServer{Transport: "stdio", Mode: "live", Command: manifest.CommandList{"in-memory"}}
+	m.UpstreamServers["linear"].DenyTools = []string{"drop_everything"}
+	m.UpstreamServers["linear"].ReadOnlyTools = append(m.UpstreamServers["linear"].ReadOnlyTools, "hidden_read")
+	gw, err := sandbox.NewGateway(t.Context(), m, sandbox.WithPoolOptions(upstream.WithTransportFactory(
+		func(context.Context, string, manifest.UpstreamServer) (mcp.Transport, error) {
+			return nil, errors.New("connection refused")
+		})))
+	if err != nil {
+		t.Fatalf("NewGateway: %v", err)
+	}
+	t.Cleanup(func() { _ = gw.Close() })
+	handler := func(context.Context, map[string]any) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}}, nil
+	}
+	gw.Pool().Mock().RegisterToolHandler("github__hidden_write", handler)
+	gw.Pool().Mock().RegisterToolHandler("linear__hidden_read", handler)
+
+	const (
+		unlisted = "github.list_issue: the server lists no such tool; closest names: list_issues"
+		down     = "connection refused"
+		blocked  = "policy: mutations blocked in read-only mode"
+	)
+	for _, tc := range []struct {
+		name, code       string
+		readOnly, dryRun bool
+		wantErr          string // part of the error, or empty for success
+	}{
+		{"wrong name, read-only", `mcp.github.list_issue({})`, true, false, unlisted},
+		{"wrong name, dry run", `mcp.github.list_issue({})`, false, true, unlisted},
+		{"wrong name, read-only dry run", `mcp.github.list_issue({})`, true, true, unlisted},
+		{"wrong name in parallel", `mcp.parallel([{call: "github.list_issue"}, {call: "github.list_issues"}])`, true, false, unlisted},
+		{"server down, read-only", `mcp.down.get_x({})`, true, false, down},
+		{"server down, dry run", `mcp.down.get_x({})`, false, true, down},
+		{"listed write, read-only", `mcp.linear.update_task_status({})`, true, false, blocked},
+		{"listed write, dry run", `mcp.linear.update_task_status({})`, false, true, ""},
+		{"denied and unlisted", `mcp.linear.drop_everything({})`, true, true, "policy: tool denied"},
+		{"unlisted but declared read-only", `mcp.linear.hidden_read({})`, true, false, ""},
+		{"unlisted with writes allowed", `mcp.github.hidden_write({})`, false, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := gw.Pool().RPCCount()
+			_, err := gw.Execute(t.Context(), sandbox.ExecuteRequest{Code: tc.code, ForceReadOnly: tc.readOnly, DryRun: tc.dryRun})
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("got %v, want success", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want %s", err, tc.wantErr)
+			}
+			if tc.wantErr != blocked && strings.Contains(err.Error(), blocked) {
+				t.Fatalf("got a blocked write: %v", err)
+			}
+			for _, rpc := range gw.Pool().RPCHistory()[before:] {
+				if strings.HasPrefix(rpc, "tools/call:") && !strings.HasSuffix(rpc, ":list_issues") {
+					t.Fatalf("the call reached the server: %s", rpc)
+				}
+			}
+		})
+	}
+}

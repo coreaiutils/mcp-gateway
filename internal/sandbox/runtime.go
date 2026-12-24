@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/coreaiutils/mcp-gateway/internal/blobs"
+	"github.com/coreaiutils/mcp-gateway/internal/policy"
 	"github.com/coreaiutils/mcp-gateway/internal/upstream"
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/parser"
@@ -1823,16 +1824,24 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 	rt.gw.clearOfflineCooldown(server)
 
 	// 1. Resolve tool read-only classification (lazily indexing server once via singleflight if unknown).
-	isReadOnly, indexErr := rt.resolveToolReadOnly(ctx, server, tool, srvEntry, tracked)
-	if errors.Is(indexErr, context.DeadlineExceeded) {
-		// Without this, read-only mode would report a server that hangs as a blocked write.
-		return nil, rt.gw.redactError(fmt.Errorf("%s: %w", name, indexErr))
-	}
+	isReadOnly, listErr := rt.resolveToolReadOnly(ctx, server, tool, srvEntry, tracked)
 
 	// 2. Enforce policy authorization (honoring both global and per-session read-only enforcement).
 	effectiveReadOnly := rt.forceReadOnly || snap.effectiveReadOnly
-	if err := snap.policy.EvaluateTool(server, tool, isReadOnly, srvEntry.cfg, effectiveReadOnly, rt.dryRun); err != nil {
-		return nil, rt.gw.redactError(err)
+	policyErr := snap.policy.EvaluateTool(server, tool, isReadOnly, srvEntry.cfg, effectiveReadOnly, rt.dryRun)
+	if listErr != nil && !isReadOnly {
+		// The tool only counts as a write because it is not listed, so say that instead.
+		blocked := errors.Is(policyErr, policy.ErrReadOnlyMode) || errors.Is(policyErr, policy.ErrDryRunOnly)
+		preview := policyErr == nil && rt.dryRun
+		if blocked || preview {
+			return nil, rt.gw.redactError(fmt.Errorf("%s: %w", name, listErr))
+		}
+	}
+	if policyErr != nil {
+		return nil, rt.gw.redactError(policyErr)
+	}
+	if errors.Is(listErr, context.DeadlineExceeded) {
+		return nil, rt.gw.redactError(fmt.Errorf("%s: %w", name, listErr))
 	}
 
 	// 3. Dry-run interception for mutating tools (zero upstream RPCs).
@@ -1919,7 +1928,9 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 	return unwrapped, nil
 }
 
-func (rt *execRuntime) resolveToolReadOnly(ctx context.Context, server, tool string, srvEntry *serverEntry, c *upstreamCall) (readOnly bool, indexErr error) {
+// resolveToolReadOnly reports whether the tool only reads.
+// For a tool that is not in the list of the server, listErr says why.
+func (rt *execRuntime) resolveToolReadOnly(ctx context.Context, server, tool string, srvEntry *serverEntry, c *upstreamCall) (readOnly bool, listErr error) {
 	// Highest priority: explicit mutating_tools override always forces readOnly=false.
 	if len(srvEntry.mutatingSet) > 0 {
 		if _, ok := srvEntry.mutatingSet[normalizeToolOverrideName(server, tool)]; ok {
@@ -1931,7 +1942,7 @@ func (rt *execRuntime) resolveToolReadOnly(ctx context.Context, server, tool str
 	}
 	// Lazily fetch tools/list once for this server via singleflight.
 	rpcCtx, cancel := rt.rpcContext(ctx, c)
-	indexErr = deadlineCause(rpcCtx, rt.gw.EnsureServerIndexed(rpcCtx, server))
+	listErr = deadlineCause(rpcCtx, rt.gw.EnsureServerIndexed(rpcCtx, server))
 	cancel()
 	if entry, ok := rt.gw.index.GetTool(server, tool); ok {
 		return entry.ReadOnly, nil
@@ -1939,11 +1950,24 @@ func (rt *execRuntime) resolveToolReadOnly(ctx context.Context, server, tool str
 	// Check explicit read_only_tools override even for custom/unadvertised tools.
 	if len(srvEntry.readOnlySet) > 0 {
 		if _, ok := srvEntry.readOnlySet[normalizeToolOverrideName(server, tool)]; ok {
-			return true, indexErr
+			return true, listErr
 		}
 	}
 	// Conservative default: unknown tools are treated as mutating so policy protects them.
-	return false, indexErr
+	if listErr == nil {
+		listErr = &unlistedToolError{closest: rt.gw.index.ClosestTools(server, tool, 3)}
+	}
+	return false, listErr
+}
+
+// unlistedToolError reports a tool that is not in the list of a server that answered.
+type unlistedToolError struct{ closest []string }
+
+func (e *unlistedToolError) Error() string {
+	if len(e.closest) == 0 {
+		return "the server lists no tools"
+	}
+	return "the server lists no such tool; closest names: " + strings.Join(e.closest, ", ")
 }
 
 // normalizeToolOverrideName strips optional "server__" or "server." prefixes (case-insensitively)

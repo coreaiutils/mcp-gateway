@@ -633,3 +633,33 @@ func TestTokenizeAppendStackAndUnicodeFallback(t *testing.T) {
 		t.Fatalf("tokenizeAppend with non-empty dst = %#v, want %#v", got, want)
 	}
 }
+
+func TestClosestTools(t *testing.T) {
+	t.Parallel()
+
+	idx := New()
+	idx.UpsertServerTools("jira", []*mcp.Tool{{Name: "search_issues"}})
+	idx.UpsertServerTools("notion", []*mcp.Tool{
+		{Name: "notion-create-comment"}, {Name: "notion-create-pages"}, {Name: "notion-fetch"},
+		{Name: "notion-get-async-task"}, {Name: "notion-get-users"}, {Name: "notion-memory-search"},
+		{Name: "notion-query-data-sources"}, {Name: "notion-search"}, {Name: "notion-update-page"},
+	})
+	for _, tc := range []struct{ server, name, want string }{
+		{"jira", "search_issue", "search_issues"},
+		{"jira", "jira.searchIssues", "search_issues"},
+		{"jira", "zzz", "search_issues"},
+		{"jira", "", "search_issues"},
+		{"notion", "create_page", "notion-create-pages"},
+		{"notion", "notion_serch", "notion-search"},
+		{"notion", "get_users", "notion-get-users"},
+		{"notion", "query_data_source", "notion-query-data-sources"},
+	} {
+		got := idx.ClosestTools(tc.server, tc.name, 3)
+		if len(got) == 0 || got[0] != tc.want || len(got) > 3 {
+			t.Errorf("ClosestTools(%q, %q) = %v, want %s first", tc.server, tc.name, got, tc.want)
+		}
+	}
+	if got := idx.ClosestTools("missing", "x", 3); len(got) != 0 {
+		t.Errorf("ClosestTools of an unknown server = %v, want none", got)
+	}
+}
