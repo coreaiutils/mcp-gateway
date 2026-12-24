@@ -553,12 +553,14 @@ func (d *Daemon) startHTTP(runCtx context.Context) error {
 
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", d.withBearerAuth(streamHandler))
+	mux.Handle("GET /mcp", d.withBearerAuth(endWith(runCtx, streamHandler)))
 	mux.HandleFunc("/healthz", d.handleHealthz)
 	mux.Handle("/metrics", d.withBearerAuth(http.HandlerFunc(d.handleMetrics)))
 
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		ConnState:         closeUnusedConns(runCtx),
 	}
 
 	d.mu.Lock()
@@ -579,6 +581,31 @@ func (d *Daemon) startHTTP(runCtx context.Context) error {
 	}()
 
 	return nil
+}
+
+// endWith cancels requests to next once ctx is done. Event streams need it because they
+// stay open as long as the client does, and http.Server.Shutdown waits for them.
+func endWith(ctx context.Context, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCtx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		stop := context.AfterFunc(ctx, cancel)
+		defer stop()
+		next.ServeHTTP(w, r.WithContext(reqCtx))
+	})
+}
+
+// closeUnusedConns returns a ConnState hook that closes connections without a request once
+// ctx is done. http.Server.Shutdown waits more than 5 seconds before it closes them.
+func closeUnusedConns(ctx context.Context) func(net.Conn, http.ConnState) {
+	var unused sync.Map // net.Conn -> func() bool that keeps the connection open
+	return func(conn net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			unused.Store(conn, context.AfterFunc(ctx, func() { _ = conn.Close() }))
+		} else if keep, ok := unused.LoadAndDelete(conn); ok {
+			keep.(func() bool)()
+		}
+	}
 }
 
 var (
