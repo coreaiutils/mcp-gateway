@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"io"
 	"log/slog"
 	"strings"
@@ -60,5 +62,75 @@ func TestSDKLogHandlerKeepsWarnings(t *testing.T) {
 	logger.Warn("problem", "a", 1)
 	if got := logs.String(); strings.Contains(got, "routine") || !strings.Contains(got, "level=WARN msg=problem k=v g.a=1") {
 		t.Fatalf("logs = %q, want only the warning with its attributes", got)
+	}
+}
+
+const listenRequest = `{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"_meta":{` +
+	`"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"log-test","version":"1"},` +
+	`"io.modelcontextprotocol/clientCapabilities":{}},"notifications":{"toolsListChanged":true}}}`
+
+// The messages belong to the SDK, so this test runs real sessions to notice when they change.
+func TestClosedSessionsAreNotProblems(t *testing.T) {
+	for _, level := range []slog.Level{slog.LevelInfo, slog.LevelDebug} {
+		t.Run(level.String(), func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: level}))
+			m := manifest.DefaultManifest()
+			m.Gateway.BlobsDir = t.TempDir()
+			m.Gateway.TelemetryPath = ":memory:"
+			gw, err := sandbox.NewGateway(t.Context(), m)
+			if err != nil {
+				t.Fatalf("sandbox.NewGateway: %v", err)
+			}
+			defer gw.Close()
+			srv := New(gw, WithLogger(logger))
+
+			// start returns after the server has received a subscriptions/listen request.
+			start := func(ctx context.Context) (*io.PipeWriter, chan error) {
+				serverR, clientW := io.Pipe()
+				acked, serverW := io.Pipe()
+				served := make(chan error, 1)
+				go func() {
+					served <- srv.ServeTransport(ctx, &mcp.IOTransport{Reader: serverR, Writer: serverW})
+					_ = serverW.Close()
+				}()
+				if _, err := io.WriteString(clientW, listenRequest+"\n"); err != nil {
+					t.Fatal(err)
+				}
+				answers := bufio.NewReader(acked)
+				line, err := answers.ReadString('\n')
+				if err != nil || !strings.Contains(line, "notifications/subscriptions/acknowledged") {
+					t.Fatalf("answer to listen = %s, %v", line, err)
+				}
+				go func() { _, _ = io.Copy(io.Discard, answers) }()
+				return clientW, served
+			}
+
+			client, served := start(t.Context())
+			_ = client.Close()
+			<-served
+			ctx, stop := context.WithCancel(t.Context())
+			_, served = start(ctx)
+			stop()
+			<-served
+
+			for _, msg := range []string{"failed to write response", "server run cancelled"} {
+				if got := strings.Contains(logs.String(), msg); got != (level == slog.LevelDebug) {
+					t.Errorf("%q logged = %v at %v:\n%s", msg, got, level, logs.String())
+				}
+			}
+			if got := logs.String(); strings.Contains(got, "level=WARN") || strings.Contains(got, "level=ERROR") {
+				t.Errorf("a closed session was logged as a problem:\n%s", got)
+			}
+		})
+	}
+}
+
+func TestLostAnswersStayWarnings(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(sdkLogHandler{slog.NewTextHandler(&logs, nil)})
+	logger.Warn("failed to write response", "method", "tools/call", "id", 1)
+	if !strings.Contains(logs.String(), "level=WARN") {
+		t.Fatalf("logs = %q, want the lost answer", logs.String())
 	}
 }

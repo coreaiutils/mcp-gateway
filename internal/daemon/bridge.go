@@ -23,6 +23,7 @@ const (
 		`{"jsonrpc":"2.0","method":"notifications/resources/list_changed"}` + "\n"
 
 	errMsgDaemonStopped = "mcpgw: the shared daemon stopped before answering; this request may or may not have run. The next request reconnects."
+	errMsgInputClosed   = "mcpgw: the client closed its input before the answer; this request may or may not have run."
 )
 
 // bridge relays JSON-RPC messages between one MCP client on stdio and the shared daemon,
@@ -78,7 +79,7 @@ func (b *bridge) forward(ctx context.Context, stdin io.Reader) error {
 			return context.Cause(ctx)
 		}
 		if err != nil {
-			_ = b.link.conn.CloseWrite()
+			b.link.closeInput()
 			select {
 			case <-b.link.done:
 			case <-ctx.Done():
@@ -209,7 +210,11 @@ func (b *bridge) receive(l *link, reader *messageReader, preamble []byte) error 
 	}
 	// Unblocks a send still in progress before writing to a client that may not be reading.
 	_ = l.conn.Close()
-	return b.writeErrors(l.close(), errMsgDaemonStopped)
+	unanswered, inputClosed := l.close()
+	if inputClosed {
+		return b.writeErrors(unanswered, errMsgInputClosed)
+	}
+	return b.writeErrors(unanswered, errMsgDaemonStopped)
 }
 
 func (b *bridge) writeErrors(ids []jsontext.Value, text string) error {
@@ -248,9 +253,11 @@ type link struct {
 	conn *net.UnixConn
 	done chan struct{} // closed once receive returns
 
-	mu      sync.Mutex
-	closed  bool
-	pending map[string]pendingRequest
+	mu     sync.Mutex
+	closed bool
+	// inputClosed means that the client sends nothing more, which makes the daemon end the connection.
+	inputClosed bool
+	pending     map[string]pendingRequest
 }
 
 type pendingRequest struct {
@@ -303,19 +310,26 @@ func (l *link) answered(ids []jsontext.Value) {
 	}
 }
 
-// close ends the link and returns the delivered requests that never got an answer.
-func (l *link) close() []jsontext.Value {
+func (l *link) closeInput() {
+	l.mu.Lock()
+	l.inputClosed = true
+	l.mu.Unlock()
+	_ = l.conn.CloseWrite()
+}
+
+// close ends the link. It returns the delivered requests that never got an answer, and whether
+// the client had closed its input.
+func (l *link) close() (unanswered []jsontext.Value, inputClosed bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.closed = true
-	var unanswered []jsontext.Value
 	for key, req := range l.pending {
 		if !req.sending {
 			delete(l.pending, key)
 			unanswered = append(unanswered, req.id)
 		}
 	}
-	return unanswered
+	return unanswered, l.inputClosed
 }
 
 // idKey normalizes an ID because the daemon may spell the same value differently when echoing it.
