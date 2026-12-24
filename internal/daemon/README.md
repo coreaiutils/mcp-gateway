@@ -24,6 +24,8 @@ Shared local daemon host and stdio-to-UDS client shim for `mcpgw`. The daemon mu
 - `[daemon.go:Daemon.ReadOnlySocketPath]` — Returns the expanded companion read-only UDS path.
 - `[daemon.go:Daemon.HTTPAddr]` — Returns the bound TCP HTTP listener address.
 - `[daemon.go:Daemon.ActiveClients]` — Returns the current count of connected UDS MCP clients.
+- `[control.go:Inspect]`, `[control.go:Status]` & `[control.go:ErrNotRunning]` — Reports the PID, version, and files of the daemon behind a socket.
+- `[control.go:Stop]` — Sends `SIGTERM` to that daemon and waits until it releases its lock.
 - `[shim.go:DefaultStartTimeout]` — Default timeout waiting for an auto-started daemon socket (`10 * time.Second`).
 - `[shim.go:DefaultDialTimeout]` — Default per-attempt UDS dial timeout (`2 * time.Second`).
 - `[shim.go:ConnectOptions]` — Configuration for the stdio-to-UDS shim (socket, manifest, log, auto-start, read-only, extra args, logger).
@@ -36,6 +38,8 @@ Shared local daemon host and stdio-to-UDS client shim for `mcpgw`. The daemon mu
 - `[daemon.go:Daemon.startUDS]` & `[daemon.go:Daemon.handleUDSConn]` — Connections accepted on the companion `.ro.sock` enforce `server.ServerOptions{ForceReadOnly: true}` per session.
 - `[daemon.go:Daemon.Shutdown]` — Safe to call multiple times via `sync.Once`; bounds goroutine drain wait by `ctx` (or `ShutdownGrace`).
 - `[shim.go:ConnectStdio]`, `[shim.go:ensureDaemonAndDial]`, `[shim.go:flockContext]` & `[shim.go:waitForDaemonReady]` — Requires non-nil `stdin` and `stdout`; serializes concurrent auto-start attempts with non-blocking `flock` + progressive backoff (`2ms -> 4ms -> 8ms -> 16ms -> 25ms`) honoring `ctx` and `startTimeout` cancellation on `daemon.spawn.lock`, re-dials and waits for a stopping daemon before spawning, launches the detached daemon with `Setsid: true`, `cmd.Stdout = nil` (zero stdout pollution), and `cmd.Stderr` redirected to `daemon.log`, and waits for socket readiness with the same progressive backoff.
+- `[control.go:findDaemon]` — Trusts `daemon.pid` only while another process holds `daemon.lock`; `[daemon.go:Daemon.startUDS]` removes a leftover PID file as soon as it holds the lock.
+- `[shim.go:openDaemonLog]` — Moves a log over 10 MiB to `daemon.log.1` before a daemon starts.
 - `[shim.go:dialOrDaemonExit]` — Before spawning, waits until no process holds `daemon.lock` or a daemon accepts connections, because a stopping daemon closes its sockets before it releases the lock.
 - `[bridge.go:bridgeStdio]` — Relays whole JSON-RPC messages and outlives daemon connections; returns when `stdin` ends (after `conn.CloseWrite()` and the daemon's remaining answers), when `stdout` fails, or when `ctx` ends.
 - `[bridge.go:bridge.deliver]` — Reconnects only for requests, and resends a request only when its write was cut before the last byte. Delivered requests that lose their connection get a JSON-RPC error (`-32000`) and are never resent.

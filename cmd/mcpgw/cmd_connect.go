@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -25,6 +26,9 @@ func (c *ConnectCmd) Run(app *AppContext) error {
 	var extraArgs []string
 	if c.Watch {
 		extraArgs = append(extraArgs, "--watch")
+	}
+	if app.Logger.Enabled(app.Ctx, slog.LevelDebug) {
+		extraArgs = append(extraArgs, "--verbose")
 	}
 
 	manifestPath := strings.TrimSpace(c.Manifest)

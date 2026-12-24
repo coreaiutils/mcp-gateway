@@ -21,6 +21,8 @@ const (
 	// DefaultDialTimeout is the per-attempt Unix socket dial timeout.
 	DefaultDialTimeout = 2 * time.Second
 
+	maxLogBytes = 10 << 20
+
 	initPollBackoff = 2 * time.Millisecond
 	maxPollBackoff  = 25 * time.Millisecond
 	// lockPollInterval is how long dialOrDaemonExit waits on the lock between dial attempts.
@@ -185,7 +187,7 @@ func ensureDaemonAndDial(
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
 		return nil, fmt.Errorf("shim: create log dir: %w", err)
 	}
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	logFile, err := openDaemonLog(logPath)
 	if err != nil {
 		return nil, fmt.Errorf("shim: open daemon log %q: %w", logPath, err)
 	}
@@ -214,6 +216,17 @@ func ensureDaemonAndDial(
 	go func() { _ = cmd.Wait() }()
 
 	return waitForDaemonReady(ctx, targetSockPath, logPath, startTimeout, dialTimeout)
+}
+
+// openDaemonLog opens the log for appending. A log over maxLogBytes first replaces logPath.1, which
+// is safe here because the caller has checked that no daemon is running.
+func openDaemonLog(logPath string) (*os.File, error) {
+	if info, err := os.Stat(logPath); err == nil && info.Mode().IsRegular() && info.Size() > maxLogBytes {
+		if err := os.Rename(logPath, logPath+".1"); err != nil {
+			return nil, err
+		}
+	}
+	return os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 }
 
 // dialOrDaemonExit returns a connection if a daemon is accepting, or nil once none holds lockPath.
