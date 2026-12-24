@@ -1,6 +1,7 @@
 package index
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -569,6 +570,44 @@ func (idx *Index) GetTool(server, tool string) (ToolEntry, bool) {
 		return entry, true
 	}
 	return ToolEntry{}, false
+}
+
+// ClosestTools returns up to limit tool names of server, starting with the most similar to name.
+func (idx *Index) ClosestTools(server, name string, limit int) []string {
+	type candidate struct {
+		name  string
+		score float64
+	}
+	want := letterPairs(normalizeToolName(server, name))
+	tools := idx.ListServerTools(server)
+	candidates := make([]candidate, len(tools))
+	for i, t := range tools {
+		have := letterPairs(t.Name)
+		common := 0
+		for pair := range want {
+			if have[pair] {
+				common++
+			}
+		}
+		candidates[i] = candidate{t.Name, 2 * float64(common) / float64(max(1, len(want)+len(have)))}
+	}
+	slices.SortStableFunc(candidates, func(a, b candidate) int { return cmp.Compare(b.score, a.score) })
+
+	names := make([]string, 0, limit)
+	for _, c := range candidates[:min(limit, len(candidates))] {
+		names = append(names, c.name)
+	}
+	return names
+}
+
+// letterPairs returns the pairs of adjacent letters in s, ignoring case and separators.
+func letterPairs(s string) map[string]bool {
+	s = strings.NewReplacer("_", "", "-", "", ".", "").Replace(strings.ToLower(s))
+	pairs := make(map[string]bool, len(s))
+	for i := range len(s) - 1 {
+		pairs[s[i:i+2]] = true
+	}
+	return pairs
 }
 
 // FindByFullName returns the tool of one of servers whose full name ("server.tool") is fullName.
