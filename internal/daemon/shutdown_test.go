@@ -92,5 +92,12 @@ func TestHTTPShutdownWithUnusedConnection(t *testing.T) {
 	}
 	defer conn.Close()
 
+	// The server accepts in order, so an answer here means it already holds conn.
+	resp, err := http.Get("http://" + d.HTTPAddr() + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz: %v", err)
+	}
+	_ = resp.Body.Close()
+
 	stopTestDaemon(t, d)
 }
