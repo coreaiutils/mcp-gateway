@@ -3,6 +3,7 @@ package manifest
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -792,5 +793,37 @@ upstream_servers:
 				t.Fatalf("Parse(%s): got %v, want substring %q", tc.name, err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestAuthGrant(t *testing.T) {
+	const yamlFmt = "version: \"1.0\"\nupstream_servers:\n  s:\n    transport: %s\n    url: https://mcp.example/mcp\n    auth: {%s}\n"
+	tests := []struct {
+		transport, auth string
+		wantErr         string
+		usesLogin       bool
+	}{
+		{"http", "type: oauth2, grant: authorization_code", "", true},
+		{"http", "type: oauth2, grant: authorization_code, scopes: [read]", "", true},
+		{"http", "type: oauth2, grant: client_credentials, client_id: a, token_url: https://x/t", "", false},
+		{"http", "type: oauth2, client_id: a, token_url: https://x/t", "", false},
+		{"http", "type: oauth2, grant: password", "unsupported auth.grant", false},
+		{"http", "type: bearer, grant: authorization_code, token_env: T", "requires auth.type oauth2", false},
+		{"sse", "type: oauth2, grant: authorization_code", "requires the http transport", false},
+		{"http", "type: oauth2, grant: authorization_code, client_id: a", "accepts only scopes", false},
+	}
+	for _, tt := range tests {
+		m, err := Parse(fmt.Appendf(nil, yamlFmt, tt.transport, tt.auth))
+		if tt.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("%s, %s: error %v, want %q", tt.transport, tt.auth, err, tt.wantErr)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s, %s: %v", tt.transport, tt.auth, err)
+		} else if got := m.UpstreamServers["s"].UsesLogin(); got != tt.usesLogin {
+			t.Errorf("%s: UsesLogin = %v", tt.auth, got)
+		}
 	}
 }

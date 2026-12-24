@@ -210,9 +210,17 @@ func (g *GatewayConfig) EffectiveRPCTimeout() time.Duration {
 	return g.DefaultRPCTimeout.Duration()
 }
 
+// Values of AuthConfig.Grant.
+const (
+	GrantClientCredentials = "client_credentials"
+	// GrantAuthorizationCode uses the login that "mcpgw auth login" stored.
+	GrantAuthorizationCode = "authorization_code"
+)
+
 // AuthConfig configures HTTP/SSE upstream authentication without storing plaintext secrets.
 type AuthConfig struct {
 	Type         string   `yaml:"type,omitempty"`          // "none" | "bearer" | "oauth2"
+	Grant        string   `yaml:"grant,omitempty"`         // oauth2: "" = GrantClientCredentials | GrantAuthorizationCode
 	Token        string   `yaml:"token,omitempty"`         // Raw placeholder (${VAR} or secret://...)
 	TokenEnv     string   `yaml:"token_env,omitempty"`     // Env var name holding bearer token
 	ClientID     string   `yaml:"client_id,omitempty"`     // OAuth 2.1 client ID
@@ -307,6 +315,11 @@ func (u *UpstreamServer) EffectiveAuth() *AuthConfig {
 		}
 	}
 	return nil
+}
+
+// UsesLogin reports whether the server needs "mcpgw auth login".
+func (u *UpstreamServer) UsesLogin() bool {
+	return u.Auth != nil && u.Auth.Type == "oauth2" && u.Auth.Grant == GrantAuthorizationCode
 }
 
 // EffectiveCacheTTL resolves the cache TTL for this server, falling back to defaultTTL

@@ -84,6 +84,7 @@ By default, manifest-backed subcommands read and write `~/.mcp_gateway/gateway_m
 | `mcpgw install` | Atomically register `mcpgw` in `~/.claude.json`, `~/.codex/config.toml`, and `~/.cursor/mcp.json` with timestamped `.bak` backups (`--client claude,codex,cursor`, `--mode alongside\|replace`, `--shared-daemon` / `--no-shared-daemon`, `-m`/`--manifest`, `--socket`, `--binary`, `--server-name personal-hybrid-gateway`, `--dry-run`). |
 | `mcpgw connect` | Bridge `stdio <-> UDS` and auto-start the shared daemon if unreachable (`-m`/`--manifest`, `--socket ~/.mcp_gateway/daemon.sock`, `--no-auto-start`, `--log ~/.mcp_gateway/daemon.log`, `--start-timeout 10s`, `--watch`, `--read-only`). |
 | `mcpgw daemon status` / `stop` | Inspect or stop the shared UDS daemon (`--socket ~/.mcp_gateway/daemon.sock`; `status` also accepts `--json`). |
+| `mcpgw auth login` / `status` / `logout` | Sign in to a remote server that uses OAuth, list stored logins, or remove one (`<server>`, `-m`/`--manifest`). See [Signing in to remote servers](#signing-in-to-remote-servers). |
 | `mcpgw serve` | Run the gateway directly over `stdio`, `uds`, or `http` (`-m`/`--manifest`, `-t`/`--transport stdio\|http\|uds`, `--listen 127.0.0.1:7337`, `--socket`, `--bearer-token` / `MCPGW_BEARER_TOKEN`, `--watch`, `--read-only`). |
 | `mcpgw doctor` | Validate manifest and env placeholders (`-m`/`--manifest`), run the 5-step mock self-test (`--self-test`), ping live upstreams (`--live`, `--timeout 10s`), or emit JSON (`--json`). |
 | `mcpgw bench` | Run local schema, startup, cache, JS filtering, and `mcp.parallel` benchmarks (`-m`/`--manifest`, `--json <path\|->`, `--skip-live`, `--timeout 10s`, `--warm-iterations 10`, `--cold-iterations 3`). |
@@ -183,6 +184,7 @@ upstream_servers:
       type: bearer              # bearer uses token / token_env (or legacy bearer_token_env)
       token: "${REMOTE_API_TOKEN}"
       # For oauth2 client credentials: client_id, client_secret, token_url, scopes
+      # For a login in the browser: type: oauth2, grant: authorization_code (optional scopes)
 
 policy:
   read_only: false              # global read-only toggle (also --read-only)
@@ -205,6 +207,34 @@ policy:
 - **Secret placeholders:** `env`, `headers`, `auth`, `url`, and `args` (including extra `command` items) support `${ENV_VAR}` (fails fast if unset) and `secret://opq/<key>`. Placeholders in `args` also see variables declared in the same server's `env` block. In `args` and `url`, write `$${NAME}` to pass a literal `${NAME}`, for example to a shell script that sets its own variable. A `secret://` reference must be the whole value, so `--token=secret://...` is not resolved. Under `auth`, only `token` and `client_secret` accept references. Values resolved in `args` and `url` are redacted from errors, upstream stderr, and logs. Resolved arguments are visible to local process listings, so prefer `env` when the server supports it. `secret://opq/<key>` runs `opq get <key>` with a 10 s timeout. According to its help text, opq 2.x requires an interactive terminal for that call. In that case, start the daemon with `opq exec -e VAR=<key> -- mcpgw serve --transport uds` and reference `${VAR}`. Runtime resolution also has an internal `exec:<cmd>` provider that is disabled by default and has no CLI/manifest opt-in flag. During `init`/`sync` live probing, unset `${ENV_VAR}` expands to `""` and `secret://opq/` is not resolved.
 
 ---
+
+### Signing in to remote servers
+
+Some remote servers accept only users who approve the access in a browser. Declare the server without credentials:
+
+```yaml
+upstream_servers:
+  linear:
+    transport: http
+    url: https://mcp.linear.app/mcp
+    auth:
+      type: oauth2
+      grant: authorization_code
+```
+
+Then sign in once. The login needs [opq](https://github.com/coreaiutils/opq) in `PATH`, both in your terminal and in the program that starts the gateway:
+
+```bash
+mcpgw auth login linear
+```
+
+- **What is stored:** the refresh token and the client registration, in one opq entry whose name starts with `mcpgw_oauth_linear_`. The gateway writes to that entry again when the server replaces the refresh token. Nothing goes into the manifest.
+- **What the gateway holds:** only access tokens, in memory. A helper process started by `opq exec` uses the refresh token.
+- **When a login is needed:** the call fails with the command to run. The gateway never opens the browser, and a running daemon uses a new login on the next call.
+- **Changing the URL:** the login belongs to the server name and URL. After changing either, sign in again.
+- **Signing out:** `mcpgw auth logout linear` removes the opq entry. An open session keeps its access token until the token expires or the session is idle for `idle_timeout`. To revoke the access on the server, use the account settings there.
+
+Limits: the server must support the `http` transport, dynamic client registration, and refresh tokens. Servers that require an app created by hand, such as GitHub and Slack, are not supported yet.
 
 ## Tradeoffs and Non-Goals
 
@@ -249,8 +279,8 @@ policy:
 ## Global Side Effects
 
 - **Local Filesystem (`~/.mcp_gateway/` & Client Configs):** Creates `0700` directories and `0600` files for manifests (`manifest.Save`), content-addressed blobs (`blobs/`, with lazy directory scanning and oldest-first eviction), async batched rotated telemetry (`telemetry.jsonl` / `.1`), and daemon runtime files (`daemon.sock`, `daemon.ro.sock`, `daemon.pid`, `daemon.lock`, `daemon.spawn.lock`, `daemon.log`). `mcpgw install` creates timestamped `.bak` backups and atomically rewrites `~/.claude.json`, `~/.codex/config.toml`, and `~/.cursor/mcp.json`.
-- **Process & Subprocess Management:** Spawns lazy upstream `stdio` child processes (forwarding redacted `stderr` to `slog`), optional detached background daemon processes (`Setsid: true` via `connect`), external `opq get <key>` secret lookups (10s timeout), and temporary sandbox/mock instances during `doctor --self-test` and `bench`.
-- **Network & IPC Listeners / Outbound Calls:** Binds local UDS sockets and optional TCP HTTP listeners (`/mcp`, `/metrics`, `/healthz`); initiates outbound HTTP/SSE MCP RPCs and OAuth2 client-credentials token requests to configured remote upstreams; when `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set, exports `mcpgw.*` metrics over OTLP/HTTP to the configured OpenTelemetry Collector.
+- **Process & Subprocess Management:** Spawns lazy upstream `stdio` child processes (forwarding redacted `stderr` to `slog`), optional detached background daemon processes (`Setsid: true` via `connect`), external `opq get <key>` secret lookups (10s timeout), helpers that renew OAuth tokens (`opq list`, `opq exec`, `opq set`), and temporary sandbox/mock instances during `doctor --self-test` and `bench`.
+- **Network & IPC Listeners / Outbound Calls:** Binds local UDS sockets and optional TCP HTTP listeners (`/mcp`, `/metrics`, `/healthz`); initiates outbound HTTP/SSE MCP RPCs and OAuth2 token requests to configured remote upstreams; opens a temporary loopback port and the browser during `mcpgw auth login`; when `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set, exports `mcpgw.*` metrics over OTLP/HTTP to the configured OpenTelemetry Collector.
 - **Background Goroutines, Timers & File Watchers:** Runs an idle-session reaper and bounded catalog fan-out workers in `upstream.Pool`, an async single-writer flush goroutine in file-backed `telemetry.Store`, an optional periodic OTLP/HTTP metric reader goroutine in `internal/metrics` (flushed with a 5s timeout on `mcpgw serve` shutdown), a lazily-activated virgin VM reservoir refill goroutine, pooled timeout timers, and multi-miss `errgroup` workers in `sandbox.Gateway`, and a debounced `fsnotify` watcher when `--watch` is enabled.
 
 ---

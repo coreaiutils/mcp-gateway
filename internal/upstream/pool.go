@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/coreaiutils/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/oauth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/sync/singleflight"
 )
@@ -865,7 +866,7 @@ func (p *Pool) withSessionRetry(ctx context.Context, server string, entry server
 		}
 		if err != nil {
 			lastErr = err
-			if !retryable || attempt == maxRestarts || ctx.Err() != nil || errors.Is(err, ErrPoolClosed) || errors.Is(err, ErrUnknownServer) {
+			if !retryable || attempt == maxRestarts || ctx.Err() != nil || errors.Is(err, ErrPoolClosed) || errors.Is(err, ErrUnknownServer) || errors.Is(err, oauth.ErrLoginRequired) {
 				return err
 			}
 			if !sleepContext(ctx, backoff) {

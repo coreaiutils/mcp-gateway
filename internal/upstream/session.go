@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/coreaiutils/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/oauth"
 	"github.com/coreaiutils/mcp-gateway/internal/policy"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -114,10 +115,15 @@ func DialSession(
 			var httpClient *http.Client
 			endpoint, httpClient, secrets, err = buildHTTPEndpoint(connectCtx, cfg, resolver)
 			if err == nil {
-				transport = &mcp.StreamableClientTransport{
+				httpTransport := &mcp.StreamableClientTransport{
 					Endpoint:   endpoint,
 					HTTPClient: httpClient,
 				}
+				if cfg.UsesLogin() {
+					err = oauth.CheckURL(endpoint)
+					httpTransport.OAuthHandler = oauth.NewHandler(serverName, oauth.EntryName(serverName, endpoint), logger, secrets.Remember)
+				}
+				transport = httpTransport
 			}
 		case "sse":
 			var endpoint string
@@ -643,6 +649,9 @@ func buildHTTPClient(ctx context.Context, cfg manifest.UpstreamServer, resolver 
 				}
 			}
 		case "oauth2":
+			if cfg.UsesLogin() {
+				break // The transport adds the token.
+			}
 			clientSecret, err := resolver.ResolveString(ctx, authCfg.ClientSecret)
 			if err != nil {
 				return nil, fmt.Errorf("resolve oauth2 client_secret: %w", err)
