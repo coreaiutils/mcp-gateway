@@ -125,7 +125,7 @@ func Login(ctx context.Context, opts LoginOptions) (res LoginResult, err error) 
 	if err := CheckURL(cred.TokenURL); err != nil {
 		return res, err
 	}
-	unlock, err := lockEntry(ctx, opts.Entry)
+	unlock, err := lockChangedLogin(ctx, opts.Entry)
 	if err != nil {
 		return res, err
 	}

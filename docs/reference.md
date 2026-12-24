@@ -231,11 +231,11 @@ mcpgw auth login linear
 ```
 
 - **What is stored:** the refresh token (or the access token, if the server issues no refresh token) and the client registration, in one opq entry whose name starts with `mcpgw_oauth_linear_`. The gateway writes to that entry again when the server replaces the refresh token. Nothing goes into the manifest.
-- **What the gateway holds:** only access tokens, in memory. A helper process started by `opq exec` uses the refresh token.
+- **What the gateway holds:** only access tokens, in memory. It keeps them between sessions until they expire, so only the first connection waits for a new token, which can take several seconds. A helper process started by `opq exec` uses the refresh token.
 - **Finding servers that need a login:** `mcpgw init` and `mcpgw doctor --live` show the `auth` block to add when a server without credentials asks for one. `mcpgw doctor` lists the servers with no stored login.
 - **When a login is needed:** the call fails with the command to run. The gateway never opens the browser, and a running daemon uses a new login on the next call.
 - **Changing the URL:** the login belongs to the server name and URL. After changing either, sign in again.
-- **Signing out:** `mcpgw auth logout linear` removes the opq entry. An open session keeps its access token until the token expires or the session is idle for `idle_timeout`. To revoke the access on the server, use the account settings there.
+- **Signing out:** `mcpgw auth logout linear` removes the opq entry. An open session keeps its access token until the token expires or the session is idle for `idle_timeout`; later sessions need a new login. To revoke the access on the server, use the account settings there.
 
 #### Servers that require your own app
 

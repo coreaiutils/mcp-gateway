@@ -17,6 +17,31 @@ import (
 // expiryMargin renews a token before it can expire on the way to the server.
 const expiryMargin = time.Minute
 
+// TokenCache keeps access tokens in memory, so that a new session does not start with a refresh,
+// which takes seconds. The zero value is ready to use.
+type TokenCache struct {
+	entries sync.Map // Entry name to cachedToken.
+}
+
+type cachedToken struct {
+	accessToken
+	loginChanged time.Time
+}
+
+// load returns no token if there was a login or a logout after the token was requested.
+func (c *TokenCache) load(entry string) accessToken {
+	v, ok := c.entries.Load(entry)
+	if !ok {
+		return accessToken{}
+	}
+	cached := v.(cachedToken)
+	if !cached.loginChanged.Equal(loginChanged(entry)) {
+		c.entries.Delete(entry)
+		return accessToken{}
+	}
+	return cached.accessToken
+}
+
 // Handler supplies the access tokens of one upstream session. It implements auth.OAuthHandler
 // from the MCP SDK, and never starts a login.
 type Handler struct {
@@ -25,18 +50,32 @@ type Handler struct {
 	logger   *slog.Logger
 	remember func(token string)
 	refresh  func(ctx context.Context, entry string) (refreshResult, error)
+	cache    *TokenCache
 
 	mu    sync.Mutex
 	token accessToken
 	// loginErr stops further attempts while the session is connecting, since each one starts
 	// processes. A connected session tries again, and so picks up a new login.
-	loginErr error
+	loginErr  error
+	connected bool
 }
 
-// NewHandler returns a Handler for the login stored under entry. It calls remember with every
-// access token before using it, so that the caller can redact them.
-func NewHandler(server, entry string, logger *slog.Logger, remember func(token string)) *Handler {
-	return &Handler{server: server, entry: entry, logger: logger, remember: remember, refresh: refresh}
+// NewHandler returns a Handler for the login stored under entry, which starts with the token in
+// cache. It calls remember with every access token before using it, so that the caller can redact
+// them.
+func NewHandler(server, entry string, logger *slog.Logger, remember func(token string), cache *TokenCache) *Handler {
+	h := &Handler{server: server, entry: entry, logger: logger, remember: remember, refresh: refresh, cache: cache, token: cache.load(entry)}
+	if h.token.Value != "" {
+		remember(h.token.Value)
+	}
+	return h
+}
+
+// Connected tells h that its session is established.
+func (h *Handler) Connected() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.connected = true
 }
 
 // TokenSource returns the current access token, renewed if it is about to expire.
@@ -82,11 +121,13 @@ func (h *Handler) renew(ctx context.Context) error {
 	if h.loginErr != nil {
 		return h.loginErr
 	}
+	changed := loginChanged(h.entry) // Read first: a login during the refresh must win.
 	res, err := h.refresh(ctx, h.entry)
 	if err != nil {
 		if errors.Is(err, ErrLoginRequired) {
+			h.cache.entries.Delete(h.entry)
 			err = h.loginError("no valid login")
-			if h.token.Value == "" {
+			if !h.connected {
 				h.loginErr = err
 			}
 		}
@@ -97,6 +138,7 @@ func (h *Handler) renew(ctx context.Context) error {
 	}
 	h.remember(res.Token.Value)
 	h.token = res.Token
+	h.cache.entries.Store(h.entry, cachedToken{res.Token, changed})
 	return nil
 }
 

@@ -187,6 +187,7 @@ type Pool struct {
 	rpcTimeout       time.Duration
 	transportFactory TransportFactory
 	callbacks        SessionCallbacks
+	tokens           oauth.TokenCache
 
 	poolCtx        context.Context
 	poolCancel     context.CancelFunc
@@ -803,7 +804,7 @@ func (p *Pool) getOrConnect(ctx context.Context, server string) (*Session, error
 			}
 		}
 
-		sess, err := DialSession(dialCtx, server, entry.cfg, p.resolver, p.logger, customTransport, p.callbacks, poolRedactor{p: p})
+		sess, err := DialSession(dialCtx, server, entry.cfg, p.resolver, p.logger, customTransport, p.callbacks, poolRedactor{p: p}, &p.tokens)
 		if err != nil {
 			return nil, err
 		}
@@ -882,7 +883,8 @@ func (p *Pool) withSessionRetry(ctx context.Context, server string, entry server
 		}
 		lastErr = err
 
-		alive := sess.Alive()
+		// The SDK reports a session that the server ended before it closes the session.
+		alive := sess.Alive() && !errors.Is(err, mcp.ErrSessionMissing)
 		if !alive {
 			p.evictSession(server, sess)
 		}

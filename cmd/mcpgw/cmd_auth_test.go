@@ -43,6 +43,7 @@ esac
 // and revokes the login when one is used twice.
 type oauthServer struct {
 	*httptest.Server
+	mcpServer *mcp.Server
 	// existingApp accepts only an app created by hand, whose tokens never expire.
 	existingApp bool
 
@@ -62,6 +63,13 @@ func (s *oauthServer) with(fn func()) {
 	fn()
 }
 
+// dropSessions makes clients connect again, as they do after an idle timeout.
+func (s *oauthServer) dropSessions() {
+	for session := range s.mcpServer.Sessions() {
+		_ = session.Close()
+	}
+}
+
 func newOAuthServer(t *testing.T) *oauthServer {
 	t.Helper()
 	s := &oauthServer{challenge: map[string]string{}, spent: map[string]bool{}}
@@ -70,6 +78,7 @@ func newOAuthServer(t *testing.T) *oauthServer {
 		func(context.Context, *mcp.CallToolRequest, greetingArgs) (*mcp.CallToolResult, any, error) {
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "hello from remote"}}}, nil, nil
 		})
+	s.mcpServer = mcpServer
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer }, nil)
 	reply := func(w http.ResponseWriter, status int, v any) {
 		w.Header().Set("Content-Type", "application/json")
@@ -314,6 +323,8 @@ func TestSubprocessOAuthLogin(t *testing.T) {
 
 	remote.with(func() { remote.access = "" })
 	wantGreeting("after the server dropped the access token", greet(t, session))
+	remote.dropSessions()
+	wantGreeting("new session", greet(t, session)) // The refresh count below must not change.
 
 	entries, err := os.ReadDir(e.store)
 	if err != nil || len(entries) != 1 {
@@ -358,6 +369,8 @@ func TestSubprocessOAuthLogin(t *testing.T) {
 	if got := e.run("auth", "status"); !strings.Contains(got, "no login") {
 		t.Fatalf("status after logout = %q", got)
 	}
+	remote.dropSessions()
+	wantLoginError("new session after logout", greet(t, session))
 	if remote.reused {
 		t.Fatal("a refresh token was used twice")
 	}

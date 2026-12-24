@@ -14,6 +14,7 @@ gateway -> mcpgw auth refresh -> opq exec -> mcpgw auth exchange -> token endpoi
 ## Interface
 - `[login.go:Login]` — Runs the browser flow with a new client registration or with an app that the user created, checks the token with `tools/list`, and stores the login. Used only by `mcpgw auth login`.
 - `[handler.go:Handler]` — `auth.OAuthHandler` for one upstream session. It renews the access token one minute before it expires or when the server rejects it, and never starts a login.
+- `[handler.go:TokenCache]` — Access tokens in memory, shared by the successive sessions of one gateway.
 - `[handler.go:LoginHint]` — `auth.OAuthHandler` for servers declared without credentials. It turns their 401 into the manifest change they need.
 - `[refresh.go:RunRefresh]` & `[refresh.go:RunExchange]` — The two helpers.
 - `[store.go:EntryName]`, `[store.go:Stored]` & `[store.go:Delete]` — Name, look up, and remove the opq entry.
@@ -23,6 +24,7 @@ gateway -> mcpgw auth refresh -> opq exec -> mcpgw auth exchange -> token endpoi
 ## Invariants
 - The entry name contains a hash of the endpoint, so changing the URL in the manifest cannot send a token to another address.
 - One process at a time uses a refresh token (`flock` on `~/.mcp_gateway/<entry>.lock`). Servers that rotate refresh tokens revoke the login when one is used twice.
+- A login or a logout sets the modification time of the lock file, also when another process runs it. `TokenCache` drops a token requested before that time, so a new session never uses the previous login.
 - `refresh` runs in its own session and ignores the caller's cancellation, because stopping between the token request and the save would lose the new refresh token.
 - Token values stay out of arguments, stdout, logs, and errors. The helpers return results over a pipe and a private Unix socket, since opq redacts the output of the programs it runs.
 - When the server issues no refresh token, the entry holds the access token, and `exchange` returns it until it expires. If the server rejects it, the user must sign in again.

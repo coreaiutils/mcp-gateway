@@ -79,6 +79,7 @@ func DialSession(
 	customTransport mcp.Transport,
 	callbacks SessionCallbacks,
 	redactor StringRedactor,
+	tokens *oauth.TokenCache,
 ) (*Session, error) {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -102,6 +103,7 @@ func DialSession(
 	var stderrWriter *io.PipeWriter
 	var stderrDone chan struct{}
 	var secrets *policy.Expander
+	var login *oauth.Handler
 	var err error
 
 	if customTransport != nil {
@@ -121,7 +123,8 @@ func DialSession(
 				}
 				if cfg.UsesLogin() {
 					err = oauth.CheckURL(endpoint)
-					httpTransport.OAuthHandler = oauth.NewHandler(serverName, oauth.EntryName(serverName, endpoint), logger, secrets.Remember)
+					login = oauth.NewHandler(serverName, oauth.EntryName(serverName, endpoint), logger, secrets.Remember, tokens)
+					httpTransport.OAuthHandler = login
 				}
 				if cfg.Anonymous() {
 					httpTransport.OAuthHandler = oauth.LoginHint{Server: serverName}
@@ -188,6 +191,10 @@ func DialSession(
 			<-stderrDone
 		}
 		return nil, scrubError(fmt.Errorf("upstream %q: connect: %w", serverName, err), secrets)
+	}
+
+	if login != nil {
+		login.Connected()
 	}
 
 	s := &Session{
