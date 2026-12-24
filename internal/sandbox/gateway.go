@@ -265,6 +265,7 @@ type gatewaySnapshot struct {
 	effectiveReadOnly bool
 	maxOutputBytes    int
 	sandboxTimeout    time.Duration
+	rpcTimeout        time.Duration
 	defaultCacheTTL   time.Duration
 }
 
@@ -339,6 +340,7 @@ func buildGatewaySnapshot(
 		effectiveReadOnly: cliReadOnly || pol.IsReadOnly(),
 		maxOutputBytes:    maxOut,
 		sandboxTimeout:    sandboxTimeout,
+		rpcTimeout:        m.Gateway.EffectiveRPCTimeout(),
 		defaultCacheTTL:   defaultTTL,
 	}
 }
@@ -834,7 +836,7 @@ func (g *Gateway) EnsureServerIndexed(ctx context.Context, server string) error 
 
 		tools, listErr := g.pool.ListTools(ctx, server)
 		if listErr != nil {
-			return nil, listErr
+			return nil, deadlineCause(ctx, listErr)
 		}
 
 		g.index.UpsertServerTools(server, tools)
@@ -1225,6 +1227,15 @@ func (g *Gateway) effectiveSandboxTimeout(snap *gatewaySnapshot, reqTimeoutMS in
 		return time.Duration(reqTimeoutMS) * time.Millisecond
 	}
 	return snap.sandboxTimeout
+}
+
+// callTimeout returns the limit for each upstream call of a program that may run for timeout,
+// or 0 for no limit. Asking for more than the usual time means that a slow call is expected.
+func (s *gatewaySnapshot) callTimeout(timeout time.Duration) time.Duration {
+	if timeout > s.sandboxTimeout {
+		return 0
+	}
+	return s.rpcTimeout
 }
 
 func cloneManifest(src *manifest.Manifest) *manifest.Manifest {

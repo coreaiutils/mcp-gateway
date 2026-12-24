@@ -38,6 +38,8 @@ const (
 var (
 	// ErrExecutionTimeout is returned when a sandboxed JavaScript program exceeds its timeout.
 	ErrExecutionTimeout = errors.New("sandbox: execution timeout")
+
+	errCallTimeout = errors.New("no answer")
 	// ErrEmptyCode is returned when Execute is invoked with empty JavaScript source.
 	ErrEmptyCode = errors.New("sandbox: code must not be empty")
 )
@@ -369,6 +371,7 @@ func (g *Gateway) Execute(ctx context.Context, req ExecuteRequest) (*ExecuteResu
 			vm:            vm,
 			baseCtx:       ctx,
 			deadline:      start.Add(timeout),
+			callTimeout:   snap.callTimeout(timeout),
 			pt:            pt,
 			dryRun:        req.DryRun,
 			forceReadOnly: req.ForceReadOnly,
@@ -704,6 +707,9 @@ type execRuntime struct {
 	dryRun        bool
 	forceReadOnly bool
 
+	// callTimeout limits each upstream call, or is 0 when only the deadline applies.
+	callTimeout time.Duration
+
 	// Inline proxy structs avoid separate heap allocations when globals are selectively bound.
 	mcpProxy  mcpRootProxy
 	blobProxy blobsProxy
@@ -805,11 +811,27 @@ func (rt *execRuntime) detachGlobals() {
 	rt.conProxy.rt = nil
 }
 
-// rpcContext lazily creates a deadline-bounded context only when an actual upstream RPC
+// rpcContext bounds c by its own limit or by the deadline of the program, whichever comes first.
+// It lazily creates the context only when an actual upstream RPC
 // (cache miss, mutation, resource read, or lazy indexing) runs, avoiding per-call context
 // allocations on warm cache hits.
-func (rt *execRuntime) rpcContext(parent context.Context) (context.Context, context.CancelFunc) {
-	return context.WithDeadline(parent, rt.deadline)
+func (rt *execRuntime) rpcContext(parent context.Context, c *upstreamCall) (context.Context, context.CancelFunc) {
+	limit := c.start.Add(rt.callTimeout)
+	if rt.callTimeout <= 0 || !limit.Before(rt.deadline) {
+		return context.WithDeadline(parent, rt.deadline)
+	}
+	return context.WithDeadlineCause(parent, limit, fmt.Errorf(
+		"%w within %s (default_rpc_timeout); set timeout_ms above %d to wait longer",
+		errCallTimeout, rt.callTimeout, rt.gw.snap.Load().sandboxTimeout.Milliseconds(),
+	))
+}
+
+// deadlineCause explains err when it only says that the deadline of ctx passed.
+func deadlineCause(ctx context.Context, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return context.Cause(ctx)
+	}
+	return err
 }
 
 func (rt *execRuntime) checkNotAborted(ctx context.Context) error {
@@ -1177,8 +1199,9 @@ func (p *resourcesProxy) Get(key string) goja.Value {
 			uri := strings.TrimSpace(call.Arguments[1].String())
 			name := "resources.read(" + server + ")"
 			tracked := cur.startCall(name)
-			rpcCtx, cancel := cur.rpcContext(cur.baseCtx)
+			rpcCtx, cancel := cur.rpcContext(cur.baseCtx, tracked)
 			data, mimeType, err := cur.gw.pool.ReadResource(rpcCtx, server, uri)
+			err = deadlineCause(rpcCtx, err)
 			cancel()
 			cur.endCall(tracked, err)
 			cur.upstreamRPCs.Add(1)
@@ -1792,7 +1815,11 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 	rt.gw.clearOfflineCooldown(server)
 
 	// 1. Resolve tool read-only classification (lazily indexing server once via singleflight if unknown).
-	isReadOnly := rt.resolveToolReadOnly(ctx, server, tool, srvEntry)
+	isReadOnly, indexErr := rt.resolveToolReadOnly(ctx, server, tool, srvEntry, tracked)
+	if errors.Is(indexErr, errCallTimeout) || errors.Is(indexErr, context.DeadlineExceeded) {
+		// Without this, read-only mode would report a server that hangs as a blocked write.
+		return nil, rt.gw.redactError(fmt.Errorf("%s: %w", name, indexErr))
+	}
 
 	// 2. Enforce policy authorization (honoring both global and per-session read-only enforcement).
 	effectiveReadOnly := rt.forceReadOnly || snap.effectiveReadOnly
@@ -1820,8 +1847,17 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 
 	// 4. Read-only path: TTL + singleflight shared cache (wrapped via COW views before exposing to JS).
 	if isReadOnly {
-		val, hit, loadErr := rt.gw.cache.EnsureLoadedShared(ctx, server, tool, args, srvEntry.cacheTTL, func(fetchCtx context.Context) (any, error) {
-			rpcCtx, cancel := rt.rpcContext(fetchCtx)
+		if srvEntry.cacheTTL > 0 {
+			if val, hit := rt.gw.cache.PeekShared(server, tool, args); hit {
+				rt.cacheHits.Add(1)
+				return val, nil
+			}
+		}
+		// The fetch may belong to another caller, so waiting for it needs a limit of its own.
+		callCtx, cancelCall := rt.rpcContext(ctx, tracked)
+		defer cancelCall()
+		val, hit, loadErr := rt.gw.cache.EnsureLoadedShared(callCtx, server, tool, args, srvEntry.cacheTTL, func(fetchCtx context.Context) (any, error) {
+			rpcCtx, cancel := rt.rpcContext(fetchCtx, tracked)
 			defer cancel()
 			callArgs := args
 			if callArgs == nil {
@@ -1829,12 +1865,12 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 			}
 			res, callErr := rt.gw.pool.CallToolWithRetry(rpcCtx, server, tool, callArgs, true)
 			if callErr != nil {
-				return nil, callErr
+				return nil, deadlineCause(rpcCtx, callErr)
 			}
 			return rt.unwrapCallToolResult(res)
 		})
 		if loadErr != nil {
-			return nil, rt.gw.redactError(fmt.Errorf("%s: %w", name, loadErr))
+			return nil, rt.gw.redactError(fmt.Errorf("%s: %w", name, deadlineCause(callCtx, loadErr)))
 		}
 		if hit {
 			rt.cacheHits.Add(1)
@@ -1845,12 +1881,13 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 	}
 
 	// 5. Mutating path: NEVER auto-retry after crash (retryable=false), then surgically invalidate ONLY this server's cache.
-	rpcCtx, cancel := rt.rpcContext(ctx)
+	rpcCtx, cancel := rt.rpcContext(ctx, tracked)
 	callArgs := args
 	if callArgs == nil {
 		callArgs = map[string]any{}
 	}
 	res, callErr := rt.gw.pool.CallToolWithRetry(rpcCtx, server, tool, callArgs, false)
+	callErr = deadlineCause(rpcCtx, callErr)
 	cancel()
 	rt.upstreamRPCs.Add(1)
 
@@ -1874,31 +1911,31 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 	return unwrapped, nil
 }
 
-func (rt *execRuntime) resolveToolReadOnly(ctx context.Context, server, tool string, srvEntry *serverEntry) bool {
+func (rt *execRuntime) resolveToolReadOnly(ctx context.Context, server, tool string, srvEntry *serverEntry, c *upstreamCall) (readOnly bool, indexErr error) {
 	// Highest priority: explicit mutating_tools override always forces readOnly=false.
 	if len(srvEntry.mutatingSet) > 0 {
 		if _, ok := srvEntry.mutatingSet[normalizeToolOverrideName(server, tool)]; ok {
-			return false
+			return false, nil
 		}
 	}
 	if entry, ok := rt.gw.index.GetTool(server, tool); ok {
-		return entry.ReadOnly
+		return entry.ReadOnly, nil
 	}
 	// Lazily fetch tools/list once for this server via singleflight.
-	rpcCtx, cancel := rt.rpcContext(ctx)
-	_ = rt.gw.EnsureServerIndexed(rpcCtx, server)
+	rpcCtx, cancel := rt.rpcContext(ctx, c)
+	indexErr = rt.gw.EnsureServerIndexed(rpcCtx, server)
 	cancel()
 	if entry, ok := rt.gw.index.GetTool(server, tool); ok {
-		return entry.ReadOnly
+		return entry.ReadOnly, nil
 	}
 	// Check explicit read_only_tools override even for custom/unadvertised tools.
 	if len(srvEntry.readOnlySet) > 0 {
 		if _, ok := srvEntry.readOnlySet[normalizeToolOverrideName(server, tool)]; ok {
-			return true
+			return true, indexErr
 		}
 	}
 	// Conservative default: unknown tools are treated as mutating so policy protects them.
-	return false
+	return false, indexErr
 }
 
 // normalizeToolOverrideName strips optional "server__" or "server." prefixes (case-insensitively)

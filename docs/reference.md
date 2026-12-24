@@ -74,6 +74,7 @@ return { count: issues.length, sample: a[0] };
 
 - **Concurrency note:** `mcp.<server>.<tool>()` and `mcp.call()` block synchronously on the single `goja` thread. Wrapping them in `Promise.all([...])` runs them **sequentially**; use `mcp.parallel([...])` for concurrent upstream calls (with a synchronous warm-cache fast path and serialized JS VM access).
 - **Partial results:** By default, one failed call makes `mcp.parallel` throw, and calls still running are cancelled. With `{ settled: true }`, every call runs to the end and each item is `{ ok: true, value }` or `{ ok: false, error }`, in the order of the specs. This includes calls blocked by policy and unknown servers. A malformed spec still throws, and so does running out of `timeout_ms`.
+- **Limit per call:** An upstream call fails after `gateway.default_rpc_timeout`, including the time to reconnect to the server, and the program goes on. A `timeout_ms` above `gateway.sandbox_timeout` removes this limit, so a program can wait for a tool that is known to be slow. A write that gets no answer may still have run.
 - **`dry_run: true` behavior:** Read-only tools execute normally (live or cached). Mutating tools perform zero upstream RPCs, record an entry in `dry_run_calls[]`, and return `{ dry_run: true, server, tool, args }`. Scripts that read real return fields from a mutating call (for example `ticket.id`) will see `undefined` or throw before reaching subsequent mutations.
 - **Errors name the call:** A failed upstream call is reported as `<server>.<tool>: <error>`, or `resources.read(<server>): <error>`. When `execute` times out or is cancelled, the error lists the calls that were still running: `sandbox: execution timeout after 15s while waiting for github.list_issues (14.2s): context deadline exceeded`. The gateway does not add the arguments, but an upstream error may contain them.
 - **Context Firewall (two distinct mechanisms):**
@@ -158,7 +159,7 @@ gateway:
   blobs_dir: ~/.mcp_gateway/blobs
   telemetry_path: ~/.mcp_gateway/telemetry.jsonl
   daemon_socket: ~/.mcp_gateway/daemon.sock
-  default_rpc_timeout: 15s
+  default_rpc_timeout: 15s        # limit for each upstream call
   sandbox_timeout: 30s
   max_output_bytes: 16384
   max_blob_bytes: 10485760
